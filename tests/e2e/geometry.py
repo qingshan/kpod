@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Measure kpod transport taps from a Kindle framebuffer.
 
-Coordinates are framebuffer pixels. The seven transport buttons are found from
+Coordinates are framebuffer pixels. The eight transport buttons are found from
 their vertical borders. E-ink captures break horizontal rules into dither, so
 a layout change fails the tour instead of tapping Play, Sync, or Bluetooth at
 a stale point. The window rule under the app title was measured on Oasis
 captures (a full-width light-gray line at y=213).
 """
 
-BUTTONS = ("back15", "play", "fwd15", "bt", "upnext", "explore", "compact")
+BUTTONS = ("back15", "play", "fwd15", "bt", "eq", "upnext", "explore", "compact")
+# Buttons before the gap in the middle of the row.
+LEFT_GROUP = 5
 SCREEN = (1264, 1680)
 WINDOW_RULE_Y = 213
 
@@ -124,11 +126,13 @@ def find_transport(width, height, pixels, dark=80):
 
     boxes.sort()
     found = []
-    if len(boxes) >= 7:
-        for start in range(len(boxes) - 6):
-            window = boxes[start:start + 7]
-            gaps = [window[i + 1] - window[i] for i in range(6)]
-            if gaps.index(max(gaps)) != 3:
+    count = len(BUTTONS)
+    if len(boxes) >= count:
+        for start in range(len(boxes) - count + 1):
+            window = boxes[start:start + count]
+            gaps = [window[i + 1] - window[i] for i in range(count - 1)]
+            # The widest gap separates the left group from the right one.
+            if gaps.index(max(gaps)) != LEFT_GROUP - 1:
                 continue
             if max(gaps) < min(gaps) + 20:
                 continue
@@ -144,7 +148,7 @@ def find_transport(width, height, pixels, dark=80):
             130 <= pitch <= 155):
         right = [width - window[0] - pitch * i for i in (2, 1, 0)]
         if all(at(x - 45, top) < dark and at(x + 45, top) < dark for x in right):
-            window[4:] = right
+            window[LEFT_GROUP:] = right
         else:
             return None
     mid_y = (top + bottom) // 2
@@ -179,6 +183,7 @@ def self_check():
         (130, 400, 200, 460, True),
         (220, 400, 290, 460, False),
         (310, 400, 380, 460, False),
+        (400, 400, 470, 460, False),
         (620, 400, 690, 460, False),
         (710, 400, 780, 460, False),
         (800, 400, 870, 460, False),
@@ -193,7 +198,7 @@ def self_check():
     play = found["play"]
     if not (130 <= play[0] <= 200 and 400 <= play[1] <= 460):
         raise AssertionError("play tap landed outside the filled button: {}".format(play))
-    if found["bt"][0] >= found["upnext"][0]:
+    if found["eq"][0] >= found["upnext"][0]:
         raise AssertionError("left and right transport groups were merged")
     short = _blank(width, height)
     _frame(width, height, 40, 400, 110, 460, short)

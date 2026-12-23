@@ -1,11 +1,11 @@
-//! Status snapshot shared with the WAF through status.json. The Now page
-//! renders `playlist` plus player fields; Explore renders the `explore` view
-//! from either the local catalog or the server queue.
-//! Playback is daemon-side (minimp3 → GStreamer); the WAF is a remote control.
+//! Status snapshot shared with the WAF through status.json. The player and
+//! Up next render `playlist` plus the player fields; Explore renders `explore`,
+//! filled from either the local catalog or the server queue.
 
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::EXPLORE_PAGE_SIZE;
+use crate::transcript::Cue;
 
 pub const STATE_IDLE: &str = "idle";
 pub const STATE_RUNNING: &str = "running";
@@ -110,6 +110,9 @@ pub struct Status {
     /// Remembered player layout. True hides the title and progress row.
     #[serde(default)]
     pub compact: bool,
+    /// True while playback uses the "Spoken Word" equalizer.
+    #[serde(default)]
+    pub spoken_word: bool,
     /// True when `transcriptApi` is set, so episodes without a feed transcript
     /// can still request one.
     #[serde(default)]
@@ -130,7 +133,7 @@ pub struct Status {
     pub explore: ExploreView,
     #[serde(default)]
     pub transcript: TranscriptView,
-    /// Latest podcast-directory search shown by Add show.
+    /// Latest podcast-directory search (`library_query`).
     #[serde(default)]
     pub library: LibraryView,
 }
@@ -172,14 +175,8 @@ impl Default for LibraryView {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct TranscriptCue {
-    pub start: u64,
-    pub end: u64,
-    pub text: String,
-}
-
+/// State of the open transcript. The daemon leaves `text` and `cues` empty and
+/// writes the document to `transcript.json`, which keeps status.json small.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TranscriptView {
@@ -188,7 +185,7 @@ pub struct TranscriptView {
     pub text: String,
     pub error: String,
     #[serde(default)]
-    pub cues: Vec<TranscriptCue>,
+    pub cues: Vec<Cue>,
 }
 
 impl Default for Status {
@@ -208,6 +205,7 @@ impl Default for Status {
             last_error: None,
             max_episodes: crate::config::default_max_episodes(),
             compact: false,
+            spoken_word: false,
             transcript_api: false,
             queue_mode: false,
             queue_shows: Vec::new(),
@@ -239,6 +237,7 @@ mod tests {
         let mut s = Status::default();
         s.state = STATE_RUNNING.to_string();
         s.phase = PHASE_SYNCING.to_string();
+        s.playing = true;
         s.downloaded = 2;
         s.max_episodes = 10;
         s.current_id = "radiolab_ep1.mp3".into();
@@ -292,6 +291,7 @@ mod tests {
             "lastError",
             "maxEpisodes",
             "compact",
+            "spokenWord",
             "transcriptApi",
             "queueMode",
             "queueShows",
@@ -322,6 +322,7 @@ mod tests {
         assert!(ex.contains_key("query"));
         let back: Status = serde_json::from_str(&json).expect("round-trip");
         assert_eq!(back.state, STATE_RUNNING);
+        assert!(back.playing);
         assert_eq!(back.playlist[0].id, "radiolab_ep1.mp3");
     }
 }

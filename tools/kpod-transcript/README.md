@@ -1,284 +1,363 @@
-# kpod transcript service
+# kpod server
 
-A TypeScript Worker on [celld](https://github.com/denoland/celld), with a
-SQLite Durable Object holding jobs, leases, and cached WebVTT. A Node.js
-runner pulls jobs over HTTP and runs ffmpeg and whisper.cpp. The runner needs
-no inbound connection. No Cloudflare account, KV namespace, or Queue is used.
+An optional server for [kpod](../../README.md). It checks your shows for new
+episodes, prepares transcripts, and keeps the queue your Kindle plays from.
 
-```text
-Kindle -> celld /transcript -> Transcripts cell (SQLite)
-Whisper runner -> celld /jobs/claim and /result/:key
-```
+It has two parts, which can share one machine:
 
-The API returns `200` with WebVTT when ready, `503` while pending, and `502`
-when a job has failed three times. Audio URLs are deduplicated by SHA-256.
-A claim lasts 12 hours, longer than the 30-minute ffmpeg and eight-hour
-Whisper timeouts. A crashed runner's job becomes claimable after its lease
-expires; an old lease cannot overwrite a newer attempt. Failed attempts retry
-after five minutes. Successful results expire after 90 days, errors after one
-hour; expired entries are removed on the next request. Jobs and results survive
-celld restarts. Audio and temporary WAV files stay on the runner and are removed
-after each attempt.
+- The **publisher** serves the queue, feeds, and transcripts, and stores
+  everything in one SQLite database.
+- The **runner** asks the publisher for work. It downloads submitted videos and
+  episodes, and transcribes audio with
+  [whisper.cpp](https://github.com/ggerganov/whisper.cpp). Nothing needs to
+  connect to it.
 
-## Local setup
+## Before you start
 
-Use Node.js 24+, [celld](https://celld.dev/docs/), ffmpeg, whisper-cli, and a
-ggml Whisper model. Commands below run in this directory. Install celld using
-its upstream installation instructions. `npm run dev` puts the project's
-esbuild on PATH for celld's bundler.
+You need:
+
+- A Linux machine with systemd. It transcribes one episode at a time on the
+  CPU, so a small server can take a long time per episode.
+- A domain name pointing to it, with ports 80 and 443 reachable. The server must
+  also be able to reach itself at that address.
+- [Node.js](https://nodejs.org/) 24 or later, `ffmpeg`, `git`, and
+  [Caddy](https://caddyserver.com/docs/install), which sets up HTTPS for you.
+- A C++ compiler and CMake, to build whisper.cpp.
+
+Transcripts are generated in English only.
+
+The steps use `kpod.example.com` for your domain and run everything on one
+machine as your own user. Replace the domain wherever it appears.
+
+## Set up
+
+### 1. Install the server
 
 ```sh
+git clone https://github.com/qingshan/kpod.git ~/kpod
+sudo mkdir -p /srv/kpod
+sudo chown "$USER" /srv/kpod
+cp -r ~/kpod/tools/kpod-transcript/. /srv/kpod/
+cd /srv/kpod
 npm ci
-cp .dev.vars.example .dev.vars
-# Replace both values with different random tokens.
-npm run dev
 ```
 
-celld serves `http://127.0.0.1:9876` and persists local state in `.celld/dev`.
-Do not use `celld dev --clean` to restart a service whose data you need.
-In a second shell, set the runner environment and start it:
+### 2. Build whisper.cpp
 
 ```sh
-export KTR_WORKER_URL=http://127.0.0.1:9876
-export KTR_RUNNER_TOKEN=THE_RUNNER_TOKEN_FROM_DEV_VARS
-export KTR_WHISPER=/srv/kpod-transcript/whisper-cli
-export KTR_MODEL=/srv/kpod-transcript/ggml-small.en.bin
-npm run runner
+git clone https://github.com/ggerganov/whisper.cpp.git /srv/kpod/whisper.cpp
+cd /srv/kpod/whisper.cpp
+cmake -B build
+cmake --build build -j --config Release
+./models/download-ggml-model.sh small.en
+cd /srv/kpod
 ```
 
-The runner processes one job at a time. Both direct audio URLs and Apple
-Podcasts episode links containing `?i=EPISODE_ID` are accepted. Whisper uses
-English, two threads, and merges short cues into sentences.
+### 3. Create the settings
 
-## Production
-
-For one host with persistent local storage, use the
-[celld systemd unit](kpod-transcript-celld.service). Install this project at
-`/srv/kpod-transcript-celld`, celld at `bin/celld`, and set the two tokens in
-`.dev.vars` with mode `0600`. Put Node.js on the service's PATH. Create
-`/var/lib/kpod-transcript-celld`, owned by the service user, and symlink the
-project's `.celld` directory to it. The unit serves loopback port `8780`;
-point Caddy at that port. Adjust the unit's user to your installation.
-This uses `celld dev --no-watch` as a single-node service: data survives
-process restarts, but there is no off-host replication. Stop the service
-before backing up the state directory, and preserve `.dev.vars` separately.
-Never run `--clean` against this state.
-
-The current installation is documented in [DEPLOYMENT.md](DEPLOYMENT.md).
-
-For a fleet backed by an object-store bucket:
-
-Follow celld's [deployment guide](https://celld.dev/docs/) to provision a
-supported object store and start a node. Use the same bucket, endpoint, and
-region for deployment and the serving node. Keep celld's internal operator
-listener private. Production deployment does **not** load `.dev.vars`.
+This writes two private files and generates a different random secret for each
+use. Run it only once: running it again replaces the secrets, and the Kindle
+would need the new ones.
 
 ```sh
-cp wrangler.json wrangler.production.json
-chmod 600 wrangler.production.json
-# Set vars.CLIENT_TOKEN and vars.RUNNER_TOKEN to different random tokens.
-export PATH="$PWD/node_modules/.bin:$PATH"
-celld deploy wrangler.production.json \
-  --bucket "$CELLD_BUCKET" --endpoint "$S3_ENDPOINT" --region "$AWS_REGION"
+secret() { openssl rand -hex 24; }
+runner_token=$(secret)
+
+sudo install -m 600 -o "$USER" /dev/null /etc/kpod-podcast.env
+cat > /etc/kpod-podcast.env <<END
+PODCAST_BASE_URL=https://kpod.example.com/youtube
+PODCAST_FEED_KEY=$(secret)
+PODCAST_ADMIN_TOKEN=$(secret)
+PODCAST_DEVICE_TOKEN=$(secret)
+PODCAST_CLIENT_TOKEN=$(secret)
+PODCAST_RUNNER_TOKEN=$runner_token
+END
+
+sudo install -m 600 -o "$USER" /dev/null /etc/kpod-transcript-runner.env
+cat > /etc/kpod-transcript-runner.env <<END
+KTR_WORKER_URL=http://127.0.0.1:8790
+KTR_RUNNER_TOKEN=$runner_token
+KTR_WHISPER=/srv/kpod/whisper.cpp/build/bin/whisper-cli
+KTR_MODEL=/srv/kpod/whisper.cpp/models/ggml-small.en.bin
+END
 ```
 
-`wrangler.production.json` is ignored by Git. These variables are included in
-the deployment stored in your bucket; restrict access to the bucket and local
-config. Keep the Worker name and Durable Object class name stable to retain
-access to their data. For AWS S3, omit `--endpoint` as described upstream.
+Keep `/youtube` at the end of `PODCAST_BASE_URL`; the Caddy configuration
+expects it.
 
-The example [Caddyfile](Caddyfile) terminates HTTPS and forwards the four API
-routes to the celld Worker listener at `127.0.0.1:8780`. Adjust the port to
-match your node. Set the runner's `KTR_WORKER_URL` to that HTTPS origin.
-The runner authenticates with `KTR_RUNNER_TOKEN`; the Kindle uses the separate
-client token. The runner accepts URLs from the authenticated Kindle, so use
-this service only with trusted clients.
+### 4. Start the services
 
-Install this directory and its npm dependencies at `/srv/kpod-transcript-celld`
-on the Whisper machine, and place the runner variables above in
-`/etc/kpod-transcript-runner.env`. Install
-[kpod-transcript-runner.service](kpod-transcript-runner.service) with your
-service manager and adjust its user and Node path if needed. Run celld under a
-service manager as well, following its deployment guide.
+This fills in your user name and the location of Node.js, then starts both
+services:
 
-Set `transcriptApi` in `/mnt/us/kpod/var/config.json` to:
-
-```text
-https://kpod.example.com/transcript?key=YOUR_CLIENT_TOKEN
+```sh
+node_dir=$(dirname "$(command -v node)")
+for unit in kpod-podcast kpod-transcript-runner; do
+  sed -e "s|^User=.*|User=$USER|" -e "s|^Environment=PATH=|&$node_dir:|" "$unit.service" |
+    sudo tee "/etc/systemd/system/$unit.service" >/dev/null
+done
+sudo systemctl daemon-reload
+sudo systemctl enable --now kpod-podcast kpod-transcript-runner
 ```
 
-Treat this URL as a secret. The new service replaces the old Python/SSH and
-Cloudflare implementations; stop their services when switching the Kindle
-URL. Their existing caches are not imported, so requested episodes will be
-transcribed again. Do not delete the old cache until the switch is verified.
+Wait a few seconds, then check the publisher. This should print `ok`:
+
+```sh
+curl http://127.0.0.1:8790/health
+```
+
+### 5. Turn on HTTPS
+
+Add the contents of [Caddyfile](Caddyfile) to `/etc/caddy/Caddyfile` and change
+the domain. Then reload Caddy and check again; this should also print `ok`:
+
+```sh
+sudo systemctl reload caddy
+curl https://kpod.example.com/health
+```
+
+### 6. Add your shows
+
+Add a show by its feed address:
+
+```sh
+./kpod.sh feeds add 'https://example.com/podcast.xml'
+```
+
+Or add every show in an OPML file:
+
+```sh
+grep -o 'xmlUrl="[^"]*"' subscriptions.opml | cut -d'"' -f2 | sed 's/&amp;/\&/g' |
+  while read -r url; do ./kpod.sh feeds add "$url"; done
+```
+
+Then run `./kpod.sh feeds list` to see them.
+
+### 7. Connect the Kindle
+
+```sh
+./kpod.sh kindle config
+```
+
+This prints `queueUrl`, `queueToken`, and `transcriptApi`. They are private:
+anyone who has them can read your feeds, change your queue, and use your server.
+
+1. Connect the Kindle by USB.
+2. Add the three settings to `kpod/var/config.json`, keeping any settings
+   already there. To keep using your OPML file and only add transcripts, copy
+   just `transcriptApi`.
+3. Eject and **restart the Kindle**.
+
+To check that it works, open **Explore** in kpod and add an episode. It shows
+**Preparing transcript**, then moves to Up next when it is ready.
+
+## Manage it from another computer
+
+`kpod.sh` manages the server on the machine where it runs. To use it from a
+checkout on your own computer:
+
+1. Make sure you can log in to the server with an SSH key, as the user from the
+   setup steps.
+2. In `tools/kpod-transcript`, copy `kpod.local.env.example` to
+   `kpod.local.env` and set the server's address. If SSH cannot find `node`, set
+   `KPOD_NODE` to its full path.
+
+Your secrets stay on the server. The examples below run in this directory;
+`./kpod.sh help` lists every command.
+
+## Update or fix it
+
+To update:
+
+```sh
+git -C ~/kpod pull
+cp -r ~/kpod/tools/kpod-transcript/. /srv/kpod/
+cd /srv/kpod
+npm ci
+sudo systemctl restart kpod-podcast kpod-transcript-runner
+```
+
+Back up `/var/lib/kpod-podcast`, `/etc/kpod-podcast.env`, and
+`/etc/kpod-transcript-runner.env`.
+
+| Problem | Try this |
+| --- | --- |
+| A service does not start | Read its log: `journalctl -u kpod-podcast -n 50` or `journalctl -u kpod-transcript-runner -n 50` |
+| The health check works locally but not over HTTPS | Check the domain's DNS, ports 80 and 443, and `journalctl -u caddy` |
+| An episode stays on **Preparing transcript** | Run `./kpod.sh transcripts list`, then read the runner's log. Long episodes take a while |
+| A transcript failed | `./kpod.sh transcripts retry EPISODE_ID` |
+| The Kindle does not show the server's queue | Compare its `config.json` with `./kpod.sh kindle config`, then restart it |
+
+## Manage shows and the queue
+
+```sh
+./kpod.sh feeds list
+./kpod.sh feeds add 'https://example.com/podcast.xml'
+./kpod.sh feeds remove SHOW_ID_OR_URL
+./kpod.sh feeds sync
+./kpod.sh episodes search 'topic' --show SHOW_ID --limit 20
+./kpod.sh queue list
+./kpod.sh queue add EPISODE_ID
+./kpod.sh queue move EPISODE_ID 1
+./kpod.sh queue remove EPISODE_ID
+./kpod.sh transcripts list --state error
+./kpod.sh transcripts status EPISODE_ID
+./kpod.sh transcripts retry EPISODE_ID
+./kpod.sh transcripts wait EPISODE_ID
+./kpod.sh transcripts show EPISODE_ID > episode.vtt
+```
+
+The server checks every show each 15 minutes; `feeds sync` does it now and
+reports errors. Removing a show also removes its episodes from search, except
+those already in the queue.
+
+A new episode takes position 2 while the first episode is in progress, including
+when paused; otherwise it takes position 1. `wait` exits when an item is ready
+or fails, after at most one hour. Add a number of seconds to change that.
 
 ## Private YouTube podcast
 
-The optional `kpod-podcast.service` on the API host accepts a single YouTube
-video URL per submission. The runner host uses `yt-dlp` to download audio,
-converts it to MP3, and produces timed WebVTT with Whisper. The API host
-copies the finished files, then lists the episode in an RSS feed. The feed
-contains standard audio enclosures and `podcast:transcript` links, which kpod
-already understands.
+Submit a YouTube video and the server saves its audio, transcribes it, and adds
+it to a private feed called **My YouTube Podcast**. Anyone who has a feed, MP3,
+or transcript link can open it.
 
-Install `yt-dlp` and Node.js 24+ on the runner host. The runner uses
-`internal/youtube-process.ts`, its existing Whisper executable and model,
-and a work directory at `/srv/kpod-transcript-celld/work`. The API host must
-be able to SSH to the runner host as `testlab` and pull files with `scp`.
-The [podcast unit](kpod-podcast.service) uses a private environment file
-`/etc/kpod-podcast.env` containing:
-
-```text
-PODCAST_ADMIN_TOKEN=RANDOM_HEX_TOKEN
-PODCAST_FEED_KEY=DIFFERENT_RANDOM_HEX_TOKEN_AT_LEAST_48_CHARS
-PODCAST_BASE_URL=https://kpod.qingshan.dev/youtube
-PODCAST_DATA_DIR=/var/lib/kpod-podcast
-PODCAST_PORT=8790
-```
-
-Create the data directory for the service user and keep the environment file
-readable only by that user. Caddy must proxy `/youtube/*` to port `8790`,
-stripping `/youtube` from the upstream path. The RSS, MP3, and WebVTT URLs
-contain the secret feed key; anyone who gets the link can read them. The
-submission and job-status endpoints separately require the admin token.
-
-From this repository, submit a video with:
+This needs [yt-dlp](https://github.com/yt-dlp/yt-dlp) where the runner is. Download
+the program for your machine from its releases page (`yt-dlp_linux`, or
+`yt-dlp_linux_aarch64` for ARM), save it as `/srv/kpod/yt-dlp`, and run
+`chmod +x /srv/kpod/yt-dlp`.
 
 ```sh
-./tools/kpod-transcript/submit-youtube.sh 'https://www.youtube.com/watch?v=VIDEO_ID'
+./kpod.sh youtube submit 'https://www.youtube.com/watch?v=VIDEO_ID'
+./kpod.sh youtube status VIDEO_ID
+./kpod.sh youtube wait VIDEO_ID
+./kpod.sh youtube retry VIDEO_ID
+./kpod.sh youtube list
 ```
 
-The script sends the URL over SSH to `outbox`, reads the admin token there,
-returns the job ID and feed URL, and never puts the token on the submitting
-machine. Check a job from this repository with:
+To find these videos in kpod's Explore, add the feed once:
 
 ```sh
-./tools/kpod-transcript/status-youtube.sh VIDEO_ID
+./kpod.sh feeds add "$(./kpod.sh youtube feed)"
 ```
 
-Submitting the same video again reports its current state. Submitting a failed
-video again retries it. The feed URL is saved on `outbox` in
-`/srv/kpod-transcript-celld/podcast-feed-url.txt` (mode `0600`). Add that URL
-as a kpod feed or place it in the Kindle's subscriptions OPML. On this
-installation, once the Kindle is online, run:
+If your Kindle uses an OPML file instead of the server's queue, add the address
+that `./kpod.sh youtube feed` prints to that file.
 
-```sh
-./tools/kpod-transcript/subscribe-youtube.sh
-```
+Only single videos work, not channels or playlists. Each is limited to six hours
+and 500 MiB of audio.
 
-The feed may be empty until the first submitted video finishes.
-
-YouTube can require sign-in for some videos or hosts. If the runner receives
-that response, place an exported Netscape-format cookie file on the runner
-host and set `PODCAST_YTDLP_COOKIES=/absolute/path/to/cookies.txt` in
-`/etc/kpod-podcast.env` on `outbox`; it is passed to the runner over SSH. Keep that file
-private and refresh it when it expires. The downloader accepts only individual
-YouTube video URLs, not channel or playlist URLs. Each video is limited to
-six hours and 500 MiB of audio; temporary work is removed after successful publication.
+YouTube can require sign-in for some videos or servers. If that happens, export
+your YouTube cookies in Netscape format, copy the file to the server, set
+`PODCAST_YTDLP_COOKIES=/absolute/path/to/cookies.txt` in
+`/etc/kpod-transcript-runner.env`, and restart `kpod-transcript-runner`. Keep that file private and
+replace it when it expires.
 
 ## Submitted podcast episodes
 
-Submit an individual podcast episode page to a separate private feed:
+Submit the web page of a single podcast episode, without following the show:
 
 ```sh
-./tools/kpod-transcript/kpod.sh podcast submit 'https://podcasts.example/show/episode'
-./tools/kpod-transcript/kpod.sh podcast list
-./tools/kpod-transcript/kpod.sh podcast status EPISODE_ID
-./tools/kpod-transcript/kpod.sh podcast wait EPISODE_ID
-./tools/kpod-transcript/kpod.sh podcast retry EPISODE_ID
-./tools/kpod-transcript/kpod.sh podcast feed
+./kpod.sh podcast submit 'https://podcasts.example/show/episode'
+./kpod.sh podcast list
+./kpod.sh podcast status EPISODE_ID
+./kpod.sh podcast wait EPISODE_ID
+./kpod.sh podcast retry EPISODE_ID
+./kpod.sh podcast feed
 ```
 
-The publisher downloads the audio on the Whisper host, converts it to MP3,
-generates timed WebVTT against that MP3, and copies both files to the publisher.
-An episode appears in **My Podcast Episodes** only after both files are ready.
-The publisher subscribes this feed automatically, so kpod can find its episodes
-in Explore and add them to Up Next. The feed uses the same private link key as
-My YouTube Podcast. Supported episode pages are those whose media can be found
-by yt-dlp; Apple Podcasts pages with an episode ID are also supported. A failed
-job can be retried by ID. Episodes are limited to six hours and 500 MiB of MP3.
+When it is ready, the episode appears in Explore under **My Podcast Episodes**.
+The server adds that feed for you. Apple Podcasts links work if they contain an
+episode ID (`?i=`). Most other pages need [yt-dlp](#private-youtube-podcast).
+The same size limits apply.
 
-## Prepared playing queue
+## Reference
 
-Manage the server's subscribed shows from this repository:
+### Settings
+
+The publisher reads `/etc/kpod-podcast.env`:
+
+| Setting | Meaning |
+| --- | --- |
+| `PODCAST_BASE_URL` | Public HTTPS address of the publisher, including `/youtube` |
+| `PODCAST_FEED_KEY` | Read access to the feeds, media, and search. At least 48 hexadecimal characters |
+| `PODCAST_ADMIN_TOKEN` | Submissions and every queue change; used by `kpod.sh` |
+| `PODCAST_DEVICE_TOKEN` | Queue changes from the Kindle (`queueToken`) |
+| `PODCAST_CLIENT_TOKEN` | Transcript requests from the Kindle |
+| `PODCAST_RUNNER_TOKEN` | Claiming jobs and posting results |
+| `PODCAST_DATA_DIR` | Data directory. Default: `/var/lib/kpod-podcast` |
+| `PODCAST_PORT` | Local port. Default: 8790 |
+
+The runner reads `/etc/kpod-transcript-runner.env`:
+
+| Setting | Meaning |
+| --- | --- |
+| `KTR_WORKER_URL` | The publisher's address, without `/youtube`. HTTPS unless it is on the same machine |
+| `KTR_RUNNER_TOKEN` | Same value as `PODCAST_RUNNER_TOKEN` |
+| `KTR_WHISPER`, `KTR_MODEL` | whisper.cpp program and model |
+| `PODCAST_YTDLP` | yt-dlp program. Default: `yt-dlp` in the install directory |
+| `PODCAST_YTDLP_COOKIES` | Cookie file for yt-dlp |
+
+### Run the runner on a second machine
+
+The publisher can stay on a small server while a faster machine does the work:
+
+1. On the faster machine, do setup steps 1 and 2, and install
+   [yt-dlp](#private-youtube-podcast) if you use it.
+2. Create only `/etc/kpod-transcript-runner.env` there. Set `KTR_WORKER_URL` to
+   `https://kpod.example.com` and copy `KTR_RUNNER_TOKEN` from the first
+   machine.
+3. Install and start only `kpod-transcript-runner` there.
+4. On the first machine, run
+   `sudo systemctl disable --now kpod-transcript-runner`.
+
+### Jobs
+
+When an episode is added to the queue, the publisher first tries the timed
+transcript advertised by its feed. If there is none, or it fails, a Whisper job
+is created. The episode enters `queue.xml` only when its transcript is ready.
+
+`GET /transcript?key=...&url=...` returns `200` with WebVTT when ready, `503`
+while pending, and `502` when a job has failed three times. Audio URLs are
+deduplicated by SHA-256. A claim lasts 12 hours, longer than the 30-minute
+ffmpeg and eight-hour Whisper timeouts. A crashed runner's job becomes claimable
+after its lease expires; an old lease cannot overwrite a newer attempt. Failed
+attempts retry after five minutes. Successful results expire after 90 days,
+errors after one hour; expired entries are removed on the next request. Audio
+and temporary WAV files are removed after each attempt.
+
+Submitted videos and episodes use the same claims and retries, after any waiting
+transcripts. The runner uploads the finished MP3, then its details and
+transcript, and only then does the episode appear in its feed.
+
+The runner fetches any URL an authenticated Kindle sends, so share the client
+token only with people you trust. It accepts direct audio URLs and Apple Podcasts
+links containing `?i=EPISODE_ID`.
+
+### Queue
+
+The private feed at `$PODCAST_BASE_URL/$PODCAST_FEED_KEY/queue.xml` lists the
+prepared episodes. The Kindle searches through `.../queue/search?q=...&show=...`,
+which returns up to 100 of the newest matches by show, title, or description,
+and lists shows through `.../queue/shows`.
+
+Queue changes need the device or admin token in an `Authorization: Bearer ...`
+header; the feed key alone grants read access. kpod checks the queue every 45
+seconds, and downloads newly prepared episodes even while playing. It also
+reports when playback starts and ends, so the server can place new episodes.
+
+## Develop
 
 ```sh
-./tools/kpod-transcript/kpod.sh feeds list
-./tools/kpod-transcript/kpod.sh feeds add 'https://example.com/podcast.xml'
-./tools/kpod-transcript/kpod.sh feeds remove SHOW_ID_OR_URL
-./tools/kpod-transcript/kpod.sh feeds sync
-./tools/kpod-transcript/kpod.sh episodes search 'topic' --show SHOW_ID --limit 20
-./tools/kpod-transcript/kpod.sh queue list
-./tools/kpod-transcript/kpod.sh queue add EPISODE_ID
-./tools/kpod-transcript/kpod.sh queue move EPISODE_ID 1
-./tools/kpod-transcript/kpod.sh queue remove EPISODE_ID
-./tools/kpod-transcript/kpod.sh transcripts list --state error
-./tools/kpod-transcript/kpod.sh transcripts status EPISODE_ID
-./tools/kpod-transcript/kpod.sh transcripts retry EPISODE_ID
-./tools/kpod-transcript/kpod.sh transcripts wait EPISODE_ID
-./tools/kpod-transcript/kpod.sh transcripts show EPISODE_ID > episode.vtt
-./tools/kpod-transcript/kpod.sh youtube list
-./tools/kpod-transcript/kpod.sh youtube submit 'https://www.youtube.com/watch?v=VIDEO_ID'
-./tools/kpod-transcript/kpod.sh youtube status VIDEO_ID
-./tools/kpod-transcript/kpod.sh youtube retry VIDEO_ID
-./tools/kpod-transcript/kpod.sh youtube wait VIDEO_ID
-```
-
-The CLI runs on `outbox` over SSH. It uses the publisher API for changes and
-reads local SQLite for detailed queue and job status. `wait` exits when an item
-is ready or fails (default timeout: one hour; pass seconds to change it).
-`transcripts show` prints the cached timed transcript. `queue move` uses
-one-based positions. A newly added episode takes position 2 while the first
-episode is in progress, including when paused; otherwise it takes position 1.
-The Kindle reports playback start and completion to the queue server. Run
-`kpod.sh help` for all commands. The older `feeds.sh`
-and YouTube scripts remain available.
-
-`add` indexes a feed immediately. `sync` refreshes every subscribed feed and
-reports source errors. The server also refreshes feeds automatically every 15
-minutes; kpod checks its playing queue every 45 seconds while idle. Removing
-a show stops future feed refreshes and removes its unqueued episodes from
-search. Episodes already in the playing queue remain available.
-
-The publisher also stores public feed subscriptions and indexes their episodes
-in SQLite. Its private queue feed at
-`$PODCAST_BASE_URL/$PODCAST_FEED_KEY/queue.xml` contains only episodes whose
-transcript is cached. The Kindle searches subscribed shows through
-`.../queue/search?q=...&show=...` and lists show filters through
-`.../queue/shows`. Each search returns up to 100 newest matching episodes.
-Search matches show names, episode titles, and episode descriptions.
-The Kindle displays ten at a time and switches pages from that cached result
-without another server request. The queue RSS carries each item's show name.
-
-Set `PODCAST_TRANSCRIPT_API` in `/etc/kpod-podcast.env` to the authenticated
-celld `/transcript?key=...` URL. When an episode is added, the publisher first
-copies a usable timed transcript advertised by the source feed. If none
-exists or the advertised link fails, it asks celld to run Whisper and polls
-until WebVTT is ready. Only then does the item
-enter `queue.xml`. Set a separate random `PODCAST_DEVICE_TOKEN` for the
-Kindle's Add, Remove, Move, refresh, and feed-subscription requests. The admin
-token also works for these requests. Both tokens use the `Authorization:
-Bearer ...` header; the private path key alone grants read access.
-
-Configure `/mnt/us/kpod/var/config.json` with `queueUrl` set to the private
-`queue.xml` URL and `queueToken` set to the device token. kpod mirrors the
-server queue on Sync and periodically while idle. Its existing OPML and
-downloaded episodes are preserved. While audio is playing, a separate queue
-update downloads newly prepared episodes in the background.
-
-## Checks
-
-```sh
+npm ci
 npm test
 npm run typecheck
-npm run build
 ```
 
-Tests use real SQLite for job transitions and stub the celld namespace. They
-cover concurrent polling, completion, retries, expired leases, authentication,
-runner requests, and transcript formatting. For a runtime smoke test, start
-`npm run dev`, request `/transcript?key=...&url=...`, claim with
-`POST /jobs/claim` and `Authorization: Bearer RUNNER_TOKEN`, then post
-`{"lease":"CLAIM_LEASE","vtt":"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello.\n"}`
-to `/result/CLAIM_KEY` with the same bearer token. The next transcript poll
-should return that WebVTT.
+`npm run podcast` and `npm run runner` start the services with settings from the
+current shell. `kpod.sh` reads the file named by `PODCAST_ENV_FILE` instead of
+`/etc/kpod-podcast.env` when it is set.
+
+Tests run the HTTP API against real SQLite and stub the downloader and Whisper. `internal/fixtures/` holds the exact feed XML that existing subscribers
+rely on. The submitted-episode test needs `ffmpeg` and `ffprobe`.
+
+The author's own installation is described in [DEPLOYMENT.md](DEPLOYMENT.md).

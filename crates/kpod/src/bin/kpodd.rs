@@ -21,8 +21,8 @@ use std::time::Duration;
 use kpodd::command::Op;
 use kpodd::sync::log_line;
 use kpodd::{
-    read_string_prop, write_string_prop, LIPC_ERROR_DUPLICATE_SERVICE_NAME, LIPC_ERROR_INVALID_ARG,
-    LIPC_OK, LOG_PATH,
+    lock, read_string_prop, write_string_prop, LIPC_ERROR_DUPLICATE_SERVICE_NAME,
+    LIPC_ERROR_INVALID_ARG, LIPC_OK, LOG_PATH,
 };
 
 #[path = "kpodd/mod.rs"]
@@ -52,10 +52,6 @@ static KEEP_RUNNING: AtomicBool = AtomicBool::new(true);
 static LAST_CMD: Mutex<Option<String>> = Mutex::new(None);
 static OP_TX: OnceLock<Sender<Op>> = OnceLock::new();
 
-fn last_cmd() -> std::sync::MutexGuard<'static, Option<String>> {
-    LAST_CMD.lock().unwrap_or_else(|p| p.into_inner())
-}
-
 // --- cmd property ----------------------------------------------------------
 
 extern "C" fn cmd_getter(
@@ -64,7 +60,7 @@ extern "C" fn cmd_getter(
     value: *mut c_void,
     data: *mut c_void,
 ) -> c_int {
-    let out = last_cmd()
+    let out = lock(&LAST_CMD)
         .clone()
         .unwrap_or_else(|| "No command yet.".to_string());
     unsafe { write_string_prop(value, data, &out) }
@@ -79,16 +75,14 @@ extern "C" fn cmd_setter(
     let Some(cmd) = (unsafe { read_string_prop(value) }) else {
         return LIPC_ERROR_INVALID_ARG;
     };
-    *last_cmd() = Some(cmd.clone());
+    *lock(&LAST_CMD) = Some(cmd.clone());
     match serde_json::from_str::<Op>(&cmd) {
         Ok(op) => {
             if let Some(tx) = OP_TX.get() {
                 let _ = tx.send(op);
             }
         }
-        Err(e) => runtime::set_status(|s| {
-            s.last_error = Some(format!("invalid command: {}", e));
-        }),
+        Err(e) => runtime::set_error(format!("invalid command: {e}")),
     }
     LIPC_OK
 }
@@ -192,8 +186,7 @@ fn main() {
             );
         }
     }
-    runtime::spawn_buttons();
-    runtime::spawn_bluetooth();
+    runtime::spawn_watchers();
 
     let (tx, rx) = mpsc::channel::<Op>();
     let _ = OP_TX.set(tx);

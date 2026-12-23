@@ -1,15 +1,9 @@
-//! On-device playback: decode an mp3 with the pure-Rust `minimp3` decoder and
-//! stream the raw PCM into the device's GStreamer `mixersink` (the E-ink
-//! mixer sink that feeds audiomgrd, which routes audio to the connected
-//! Bluetooth speaker — the Oasis has no internal speaker).
-//!
-//! The WAF's WebKit (WebKitGTK 1.0.7.2) has NO HTML5 media backend, so the
-//! original `<audio>`-in-WAF design cannot work on this device; this module is
-//! the working on-device equivalent. The WAF controls it via the
-//! `play_start`/`play_stop` ops.
+//! On-device playback: decode an mp3 with `minimp3` and stream raw PCM into the
+//! device's GStreamer `mixersink`, which feeds audiomgrd and the connected
+//! Bluetooth speaker (the Oasis has no internal speaker). The WAF's WebKit has
+//! no HTML5 media backend, so it only sends `play_start` / `play_stop`.
 //!
 //! Pipeline: `gst-launch-0.10 fdsrc ! audio/x-raw-int,rate=..,channels=..,width=16,depth=16,signed=true,endianness=1234 ! mixersink`
-//! (verified live on the device — A2DP `active_state=3` streaming to BT).
 
 use minimp3::{Decoder, Frame};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -19,27 +13,51 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::mutate_status;
 use crate::status::Status;
+use crate::voice::SpokenWord;
+use crate::{lock, mutate_status};
 
-/// Spawn the device's GStreamer pipeline consuming raw s16le PCM from stdin.
-fn spawn_sink(rate: u32, channels: u16) -> Result<Child, String> {
-    let caps = format!(
-        "audio/x-raw-int,rate={},channels={},width=16,depth=16,signed=true,endianness=1234",
-        rate, channels
-    );
-    Command::new("gst-launch-0.10")
-        .args(["fdsrc", "!", &caps, "!", "mixersink"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("could not start gst-launch-0.10 ({}): {}", e, gst_hint()))
+/// The device's GStreamer pipeline, consuming raw s16le PCM on stdin. Dropping
+/// it closes stdin (end of stream) and waits for the process to exit.
+struct Sink(Child);
+
+impl Sink {
+    fn spawn(rate: u32, channels: u16) -> Result<Self, String> {
+        let caps = format!(
+            "audio/x-raw-int,rate={rate},channels={channels},width=16,depth=16,signed=true,endianness=1234"
+        );
+        Command::new("gst-launch-0.10")
+            .args(["fdsrc", "!", &caps, "!", "mixersink"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(Self)
+            .map_err(|e| format!("could not start gst-launch-0.10 ({e}): {GST_HINT}"))
+    }
+
+    fn write(&mut self, frame: &Frame) -> std::io::Result<()> {
+        match self.0.stdin.as_mut() {
+            Some(stdin) => stdin.write_all(frame_bytes(frame)),
+            None => Err(std::io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+
+    /// Drop audio that is already queued in the pipeline.
+    fn kill(&mut self) {
+        let _ = self.0.kill();
+    }
 }
 
-fn gst_hint() -> &'static str {
-    "playback needs the device's GStreamer; install a package that ships gst-launch-0.10"
+impl Drop for Sink {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        let _ = self.0.wait();
+    }
 }
+
+const GST_HINT: &str =
+    "playback needs the device's GStreamer; install a package that ships gst-launch-0.10";
 
 fn frame_bytes(f: &Frame) -> &[u8] {
     // Frame.data is Vec<i16> (interleaved, native endian — little on ARM).
@@ -48,7 +66,7 @@ fn frame_bytes(f: &Frame) -> &[u8] {
     unsafe { std::slice::from_raw_parts(ptr, f.data.len() * 2) }
 }
 
-// Keep the decoder from filling the sink with seconds of audio ahead of playback.
+/// Keep the decoder from filling the sink with seconds of audio ahead of playback.
 fn pace_output(started: Instant, samples_written: u64, rate: u32, stop: &AtomicBool) {
     let audio_time = Duration::from_secs_f64(samples_written as f64 / rate as f64);
     let allowed_ahead = Duration::from_millis(250);
@@ -69,6 +87,86 @@ pub enum PlayEnd {
     Seek(u64),
 }
 
+/// What the playback job does when an episode ends.
+#[derive(Debug, PartialEq, Eq)]
+pub enum After {
+    /// The user picked another episode while this one was playing.
+    Switch(String),
+    Stop,
+    Advance,
+}
+
+/// Stop and switch requests for the playback job.
+pub struct Control {
+    stop: AtomicBool,
+    next: Mutex<Option<String>>,
+}
+
+impl Control {
+    pub const fn new() -> Self {
+        Self {
+            stop: AtomicBool::new(false),
+            next: Mutex::new(None),
+        }
+    }
+
+    /// Forget old requests. Call before starting a playback job.
+    pub fn reset(&self) {
+        self.request(None, false);
+    }
+
+    /// End the playback job.
+    pub fn stop(&self) {
+        self.request(None, true);
+        kill_sink();
+    }
+
+    /// End the current episode and play `id` instead.
+    pub fn switch_to(&self, id: String) {
+        self.request(Some(id), true);
+        kill_sink();
+    }
+
+    fn request(&self, next: Option<String>, stop: bool) {
+        let mut slot = lock(&self.next);
+        *slot = next;
+        self.stop.store(stop, Ordering::SeqCst);
+    }
+
+    /// Set while the current episode has been asked to end.
+    pub fn stop_flag(&self) -> &AtomicBool {
+        &self.stop
+    }
+
+    pub fn is_stopping(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    /// Take the pending request once the current episode has ended.
+    pub fn after_episode(&self) -> After {
+        let mut slot = lock(&self.next);
+        let stopped = self.stop.swap(false, Ordering::SeqCst);
+        match slot.take() {
+            Some(id) => After::Switch(id),
+            None if stopped => After::Stop,
+            None => After::Advance,
+        }
+    }
+}
+
+impl Default for Control {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Kill the sink so a blocked write returns.
+fn kill_sink() {
+    let _ = Command::new("pkill")
+        .args(["-f", "gst-launch-0.10 fdsrc"])
+        .output();
+}
+
 static SEEK_TO: AtomicI64 = AtomicI64::new(-1);
 
 /// Ask the active playback loop to move to an absolute position, in seconds.
@@ -85,6 +183,7 @@ fn take_seek() -> Option<u64> {
     }
 }
 
+/// Byte offset of each second of one mp3, extended as later seconds are needed.
 struct Mp3Index {
     path: String,
     offsets: Vec<u64>,
@@ -93,29 +192,36 @@ struct Mp3Index {
     rate: u32,
 }
 
+impl Mp3Index {
+    fn new(path: String) -> Self {
+        Self {
+            path,
+            offsets: Vec::new(),
+            next_pos: 0,
+            samples: 0,
+            rate: 0,
+        }
+    }
+}
+
 static MP3_INDEX: Mutex<Option<Mp3Index>> = Mutex::new(None);
 
 /// Byte offset of the MPEG frame that begins `target_secs` into `path`.
 fn mp3_byte_at(path: &Path, target_secs: u64) -> Option<u64> {
     let key = path.to_string_lossy().into_owned();
-    let mut guard = MP3_INDEX.lock().unwrap_or_else(|p| p.into_inner());
-    let fresh = !matches!(guard.as_ref(), Some(idx) if idx.path == key);
-    if fresh {
-        *guard = Some(Mp3Index {
-            path: key,
-            offsets: Vec::new(),
-            next_pos: 0,
-            samples: 0,
-            rate: 0,
-        });
+    let mut guard = lock(&MP3_INDEX);
+    let stale = !matches!(guard.as_ref(), Some(idx) if idx.path == key);
+    if stale {
+        *guard = Some(Mp3Index::new(key));
     }
     let idx = guard.as_mut()?;
-    if idx.offsets.len() > target_secs as usize {
-        return Some(idx.offsets[target_secs as usize]);
-    }
     extend_mp3_index(path, idx, target_secs)?;
     idx.offsets.get(target_secs as usize).copied()
 }
+
+/// Enough buffered bytes to hold the largest Layer III frame (1441) and the
+/// next header.
+const MIN_BUFFERED: usize = 2048;
 
 fn extend_mp3_index(path: &Path, idx: &mut Mp3Index, target_secs: u64) -> Option<()> {
     let mut file = std::fs::File::open(path).ok()?;
@@ -127,59 +233,50 @@ fn extend_mp3_index(path: &Path, idx: &mut Mp3Index, target_secs: u64) -> Option
     file.seek(SeekFrom::Start(idx.next_pos)).ok()?;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 64 * 1024];
-    loop {
-        if idx.offsets.len() > target_secs as usize {
-            return Some(());
-        }
-        if buf.len() < 8 {
+    let mut eof = false;
+    while idx.offsets.len() <= target_secs as usize {
+        if buf.len() < MIN_BUFFERED && !eof {
             let n = file.read(&mut chunk).unwrap_or(0);
-            if n == 0 {
-                return None;
-            }
             buf.extend_from_slice(&chunk[..n]);
+            eof = n == 0;
+            continue;
+        }
+        if buf.len() < 4 {
+            return None;
         }
         let mut i = 0usize;
-        let mut progressed = false;
-        while i + 4 <= buf.len() {
+        while i + 4 <= buf.len() && idx.offsets.len() <= target_secs as usize {
             let Some((len, rate, spf)) = mpeg_frame(&buf[i..i + 4]) else {
                 i += 1;
                 continue;
             };
-            if i + len + 4 <= buf.len() && mpeg_frame(&buf[i + len..i + len + 4]).is_none() {
+            let next = i + len;
+            if next + 4 > buf.len() && !eof {
+                break;
+            }
+            // A real frame is complete and followed by another header.
+            let complete = match buf.get(next..next + 4) {
+                Some(header) => mpeg_frame(header).is_some(),
+                None => next <= buf.len(),
+            };
+            if !complete {
                 i += 1;
                 continue;
-            }
-            if i + len > buf.len() {
-                break;
             }
             if idx.rate == 0 {
                 idx.rate = rate;
             }
-            let sec_now = if idx.rate == 0 {
-                0
-            } else {
-                idx.samples / u64::from(idx.rate)
-            };
-            while idx.offsets.len() as u64 <= sec_now {
+            let second = idx.samples / u64::from(idx.rate);
+            while idx.offsets.len() as u64 <= second {
                 idx.offsets.push(idx.next_pos + i as u64);
             }
             idx.samples += u64::from(spf);
-            i += len;
-            progressed = true;
-            if idx.offsets.len() > target_secs as usize {
-                idx.next_pos += i as u64;
-                return Some(());
-            }
-        }
-        if !progressed && i == 0 && buf.len() > 4 {
-            i = 1;
+            i = next;
         }
         idx.next_pos += i as u64;
-        buf.drain(..i.min(buf.len()));
-        if i == 0 {
-            return None;
-        }
+        buf.drain(..i);
     }
+    Some(())
 }
 
 fn id3v2_end(hdr: &[u8]) -> u64 {
@@ -288,141 +385,82 @@ pub fn play_file(
         frames_played
     };
 
-    let mut child = spawn_sink(rate as u32, channels as u16)?;
-    // A broken pipe at stream end is normal: the sink closes its stdin once
-    // it has rendered everything (EOS). Anything else is a real error.
-    let mut write_frame = |f: &Frame| -> Result<(), String> {
-        match child.stdin.as_mut() {
-            None => Err("gst stdin closed".to_string()),
-            Some(stdin) => match stdin.write_all(frame_bytes(f)) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
-                    Err("gst sink closed (end of stream)".to_string())
-                }
-                Err(e) => Err(format!("gst write failed: {}", e)),
-            },
-        }
-    };
-
+    let mut voice = SpokenWord::new(rate as u32, channels, lock(status).spoken_word);
+    let mut sink = Sink::spawn(rate as u32, channels as u16)?;
     mutate_status(status, on_update, |s| {
         s.playing = true;
         s.play_position = frames_played / rate as u64;
     });
 
-    if let Some(frame) = preload.as_ref() {
-        if frames_played >= skip_until {
-            write_frame(frame)?;
-            output_started = Some(Instant::now());
-            samples_written += frame.data.len() as u64 / channels as u64;
-            pace_output(output_started.unwrap(), samples_written, rate as u32, stop);
-        }
-        frames_played += frame.data.len() as u64 / channels as u64;
-    }
-
-    let end;
-    loop {
+    let end = loop {
         if stop.load(Ordering::SeqCst) {
-            end = PlayEnd::Stopped;
-            break;
+            break PlayEnd::Stopped;
         }
         if let Some(target) = take_seek() {
             mutate_status(status, on_update, |s| {
                 s.play_position = target;
             });
-            // Reopen the sink for every seek so queued audio from the old
-            // position cannot play after the transcript has moved.
-            end = PlayEnd::Seek(target);
-            break;
+            break PlayEnd::Seek(target);
         }
-        match decoder.next_frame() {
-            Ok(f) => {
-                let n = f.data.len() as u64 / channels as u64;
-                if frames_played >= skip_until {
-                    if let Err(e) = write_frame(&f) {
-                        // The sink closing while frames remain = the output went
-                        // away (speaker disconnected, EOS race). Not an error the
-                        // user needs to see; playback simply ends.
-                        if stop.load(Ordering::SeqCst) {
-                            end = PlayEnd::Stopped;
-                        } else if e.contains("end of stream") {
-                            end = PlayEnd::Finished;
-                        } else {
-                            drop(child.stdin.take());
-                            let _ = child.wait();
-                            return Err(e);
-                        }
-                        break;
-                    }
-                    if output_started.is_none() {
-                        output_started = Some(Instant::now());
-                    }
-                    samples_written += n;
-                    pace_output(output_started.unwrap(), samples_written, rate as u32, stop);
+        let mut frame = match preload.take().map_or_else(|| decoder.next_frame(), Ok) {
+            Ok(frame) => frame,
+            Err(minimp3::Error::Eof) => break PlayEnd::Finished,
+            Err(e) => return Err(format!("decode error: {:?}", e)),
+        };
+        let n = frame.data.len() as u64 / channels as u64;
+        if frames_played >= skip_until {
+            let spoken_word = lock(status).spoken_word;
+            voice.process(&mut frame.data, spoken_word);
+            if let Err(e) = sink.write(&frame) {
+                if stop.load(Ordering::SeqCst) {
+                    break PlayEnd::Stopped;
                 }
-                frames_played += n;
-                // About once a second, so the transcript can follow playback.
-                if frames_played % (rate as u64) < n {
-                    mutate_status(status, on_update, |s| {
-                        s.play_position = frames_played / rate as u64;
-                    });
+                // The output went away (speaker disconnected). Playback simply
+                // ends; the user does not need an error.
+                if e.kind() == std::io::ErrorKind::BrokenPipe && samples_written > 0 {
+                    break PlayEnd::Finished;
                 }
+                return Err(format!("gst write failed: {}", e));
             }
-            Err(minimp3::Error::Eof) => {
-                end = PlayEnd::Finished;
-                break;
-            }
-            Err(e) => {
-                drop(child.stdin.take());
-                let _ = child.wait();
-                return Err(format!("decode error: {:?}", e));
-            }
+            let started = *output_started.get_or_insert_with(Instant::now);
+            samples_written += n;
+            pace_output(started, samples_written, rate as u32, stop);
         }
-    }
+        frames_played += n;
+        // About once a second, so the transcript can follow playback.
+        if frames_played % (rate as u64) < n {
+            mutate_status(status, on_update, |s| {
+                s.play_position = frames_played / rate as u64;
+            });
+        }
+    };
 
-    // A seek must discard buffered audio from the old position.
     if matches!(end, PlayEnd::Seek(_)) {
-        let _ = child.kill();
+        // The caller reopens the file. Audio queued from the old position must
+        // not play after the transcript has moved.
+        sink.kill();
+        return Ok(end);
     }
-    // Close stdin (EOS for the sink) and reap the child.
-    drop(child.stdin.take());
-    let _ = child.wait();
-
-    if !matches!(end, PlayEnd::Seek(_)) {
-        mutate_status(status, on_update, |s| {
-            s.playing = false;
-        });
-    }
-    if !matches!(end, PlayEnd::Seek(_)) {
-        crate::sync::log_line(
-            log_path,
-            &format!(
-                "playback {}: {} ({}s of {}Hz/{}ch)",
-                if matches!(end, PlayEnd::Stopped) {
-                    "stopped"
-                } else {
-                    "done"
-                },
-                path.display(),
-                frames_played / rate as u64,
-                rate,
-                channels
-            ),
-        );
-    }
+    drop(sink);
+    mutate_status(status, on_update, |s| {
+        s.playing = false;
+    });
+    crate::sync::log_line(
+        log_path,
+        &format!(
+            "playback {}: {} ({}s of {}Hz/{}ch)",
+            if matches!(end, PlayEnd::Stopped) {
+                "stopped"
+            } else {
+                "done"
+            },
+            path.display(),
+            frames_played / rate as u64,
+            rate,
+            channels
+        ),
+    );
     Ok(end)
-}
-
-/// Kill any running gst-launch playback child (used by `play_stop`).
-pub fn kill_gst() {
-    let _ = Command::new("pkill")
-        .args(["-f", "gst-launch-0.10 fdsrc"])
-        .output();
-}
-
-/// Convenience: stop playback by flipping the shared flag and killing the sink.
-pub fn request_stop(stop: &AtomicBool) {
-    stop.store(true, Ordering::SeqCst);
-    kill_gst();
 }
 
 #[cfg(test)]
@@ -439,6 +477,23 @@ mod tests {
             bitrate: 128,
         };
         assert_eq!(frame_bytes(&f).len(), 2304 * 2);
+    }
+
+    #[test]
+    fn a_switch_plays_the_chosen_episode_and_a_stop_ends_the_job() {
+        let control = Control::new();
+        assert_eq!(control.after_episode(), After::Advance);
+        control.request(Some("b".into()), true);
+        assert!(control.is_stopping());
+        assert_eq!(control.after_episode(), After::Switch("b".into()));
+        assert!(
+            !control.is_stopping(),
+            "the new episode must not be stopped"
+        );
+        control.request(Some("c".into()), true);
+        control.request(None, true);
+        assert_eq!(control.after_episode(), After::Stop);
+        assert_eq!(control.after_episode(), After::Advance);
     }
 
     #[test]
@@ -472,15 +527,16 @@ mod tests {
     }
 
     #[test]
-    fn status_playing_flag_roundtrip() {
-        let s = Status {
-            playing: true,
-            ..Status::default()
-        };
-        let json = s.to_json();
-        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(v["playing"], true);
-        let back: Status = serde_json::from_str(&json).unwrap();
-        assert!(back.playing);
+    fn index_does_not_drift_across_read_chunks() {
+        let mut frame = vec![0xff, 0xfb, 0x90, 0x00];
+        frame.resize(417, 0);
+        let path = std::env::temp_dir().join(format!("kpod-mp3-long-{}", std::process::id()));
+        std::fs::write(&path, frame.repeat(5000)).unwrap();
+        // The first frame that starts at or after 60 seconds.
+        let expected = (60u64 * 44100).div_ceil(1152) * 417;
+        let mut idx = Mp3Index::new(String::new());
+        extend_mp3_index(&path, &mut idx, 60).expect("index");
+        assert_eq!(idx.offsets[60], expected);
+        let _ = std::fs::remove_file(&path);
     }
 }

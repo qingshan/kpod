@@ -1,7 +1,6 @@
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { videoId } from "./podcast.ts";
-import { podcastPageUrl } from "./podcast-process.ts";
+import { type Kind, podcast, youtube } from "./saved.ts";
 
 const usage = `Usage: kpod.sh COMMAND
 
@@ -10,13 +9,14 @@ const usage = `Usage: kpod.sh COMMAND
   queue list | add EPISODE_ID | remove EPISODE_ID | move EPISODE_ID POSITION
   transcripts list [--state STATE] [--limit N] | status EPISODE_ID
   transcripts show EPISODE_ID | retry EPISODE_ID | wait EPISODE_ID [SECONDS]
-  youtube list [--state STATE] [--limit N] | submit URL
+  youtube list [--state STATE] [--limit N] | submit URL | feed
   youtube status VIDEO_ID | retry VIDEO_ID | transcript VIDEO_ID | wait VIDEO_ID [SECONDS]
-  podcast list [--state STATE] [--limit N] | submit EPISODE_PAGE_URL
-  podcast status EPISODE_ID | retry EPISODE_ID | wait EPISODE_ID [SECONDS] | feed
+  podcast list [--state STATE] [--limit N] | submit EPISODE_PAGE_URL | feed
+  podcast status EPISODE_ID | retry EPISODE_ID | transcript EPISODE_ID | wait EPISODE_ID [SECONDS]
+  kindle config   (prints private settings for the Kindle's config.json)
 
 Queue positions start at 1. Transcript states: pending, preparing, ready, error.
-YouTube states: pending, processing, ready, error.`;
+YouTube and podcast states: pending, processing, ready, error.`;
 
 type RecordRow = Record<string, string | number | null>;
 const args = readFileSync(0).toString("utf8").split("\0").filter(Boolean);
@@ -25,7 +25,7 @@ if (!group || group === "help" || group === "--help") {
   console.log(usage);
   process.exit(0);
 }
-const variables = Object.fromEntries(readFileSync("/etc/kpod-podcast.env", "utf8").split("\n")
+const variables = Object.fromEntries(readFileSync(process.env.PODCAST_ENV_FILE || "/etc/kpod-podcast.env", "utf8").split("\n")
   .filter(line => line.includes("=")).map(line => line.split(/=(.*)/s).slice(0, 2)));
 const token = variables.PODCAST_ADMIN_TOKEN;
 const key = variables.PODCAST_FEED_KEY;
@@ -64,10 +64,6 @@ function id(value: string | undefined): string {
   if (!value || !/^[a-f0-9]{24}$/.test(value)) throw new Error("Expected a 24-character episode ID");
   return value;
 }
-function youtubeId(value: string | undefined): string {
-  if (!value || !/^[A-Za-z0-9_-]{11}$/.test(value)) throw new Error("Expected an 11-character YouTube video ID");
-  return value;
-}
 function positive(value: string | undefined, maximum = 100): number {
   const number = Number(value);
   if (!value || !Number.isInteger(number) || number < 1 || number > maximum) throw new Error(`Expected a number from 1 to ${maximum}`);
@@ -80,6 +76,12 @@ function flags(values: string[], allowed: string[]): Record<string, string> {
     result[values[i]] = values[i + 1];
   }
   return result;
+}
+function listOptions(states: string[]): { state: string; limit: number } {
+  const opts = flags(rest, ["--state", "--limit"]);
+  const state = opts["--state"] || "";
+  if (state && !states.includes(state)) failUsage();
+  return { state, limit: opts["--limit"] ? positive(opts["--limit"], 1000) : 100 };
 }
 function clean(value: unknown): string { return String(value ?? "").replace(/[\r\n\t]+/g, " "); }
 function printRows(items: RecordRow[], fields: string[]): void {
@@ -96,7 +98,9 @@ function queueEpisode(episodeId: string): RecordRow | undefined {
     next_attempt AS nextAttempt,ready_type AS type,transcript_url AS sourceTranscript
     FROM queue_episodes WHERE id=?`, episodeId);
 }
-async function waitFor(label: string, timeout: number, read: () => RecordRow | undefined): Promise<void> {
+async function waitFor(label: string, read: () => RecordRow | undefined): Promise<void> {
+  if (rest.length > 2) failUsage();
+  const timeout = rest[1] ? positive(rest[1], 86400) : 3600;
   const deadline = Date.now() + timeout * 1000;
   let previous = "";
   for (;;) {
@@ -109,6 +113,45 @@ async function waitFor(label: string, timeout: number, read: () => RecordRow | u
     if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${label}`);
     await new Promise(resolve => setTimeout(resolve, 5000));
   }
+}
+
+async function savedMedia(kind: Kind): Promise<void> {
+  const label = kind === youtube ? "YouTube" : "Podcast";
+  const itemId = () => {
+    if (!new RegExp(`^${kind.id}$`).test(rest[0] || "")) {
+      throw new Error(kind === youtube ? "Expected an 11-character YouTube video ID" : "Expected a 24-character episode ID");
+    }
+    return rest[0];
+  };
+  if (operation === "list") {
+    const { state, limit } = listOptions(["pending", "processing", "ready", "error"]);
+    printRows(rows(`SELECT * FROM ${kind.table} WHERE (?='' OR state=?) ORDER BY rowid DESC LIMIT ?`, state, state, limit),
+      ["id", ...(kind.credit === "show" ? ["show"] : []), "title", "state", "attempts", "error"]);
+    return;
+  }
+  if (operation === "wait") {
+    const item = itemId();
+    return waitFor(item, () => one(`SELECT id,state,error FROM ${kind.table} WHERE id=?`, item));
+  }
+  if (operation === "feed") {
+    exactly(0);
+    console.log(`${variables.PODCAST_BASE_URL?.replace(/\/$/, "")}/${key}${kind.path}/feed.xml`);
+    return;
+  }
+  exactly(1);
+  if (operation === "submit") {
+    if (!kind.parse(rest[0])) throw new Error(kind.invalid);
+    printOne(await json(`${kind.path}/submit`, { url: rest[0] }));
+  } else if (operation === "status") {
+    printOne(await json(`${kind.path}/jobs/${itemId()}`));
+  } else if (operation === "retry") {
+    const item = await json(`${kind.path}/jobs/${itemId()}`);
+    if (item.state !== "error") throw new Error(`${label} job is ${item.state}; only failed jobs need retry`);
+    // Older YouTube rows have no source until they are ready.
+    printOne(await json(`${kind.path}/submit`, { url: item.source || `https://www.youtube.com/watch?v=${item.id}` }));
+  } else if (operation === "transcript") {
+    process.stdout.write(await (await request(`${prefix}${kind.path}/transcripts/${itemId()}.vtt`)).text());
+  } else failUsage();
 }
 
 async function run(): Promise<void> {
@@ -167,10 +210,7 @@ async function run(): Promise<void> {
   }
   if (group === "transcripts") {
     if (operation === "list") {
-      const opts = flags(rest, ["--state", "--limit"]);
-      const state = opts["--state"] || "";
-      if (state && !["pending", "preparing", "ready", "error"].includes(state)) failUsage();
-      const limit = opts["--limit"] ? positive(opts["--limit"], 1000) : 100;
+      const { state, limit } = listOptions(["pending", "preparing", "ready", "error"]);
       printRows(rows(`SELECT id,show,title,prep_state AS state,prep_error AS error
         FROM queue_episodes WHERE queue_order IS NOT NULL AND (?='' OR prep_state=?)
         ORDER BY queue_order,id LIMIT ?`, state, state, limit), ["id", "show", "title", "state", "error"]);
@@ -192,78 +232,26 @@ async function run(): Promise<void> {
       await request(`${prefix}/queue/add`, { id: rest[0] });
       console.log(`Retrying transcript for ${rest[0]}`);
     } else if (operation === "wait") {
-      if (rest.length < 1 || rest.length > 2) failUsage();
       const episodeId = id(rest[0]);
-      const timeout = rest[1] ? positive(rest[1], 86400) : 3600;
-      await waitFor(episodeId, timeout, () => queueEpisode(episodeId));
+      await waitFor(episodeId, () => queueEpisode(episodeId));
     } else failUsage();
     return;
   }
-  if (group === "youtube") {
-    if (operation === "list") {
-      const opts = flags(rest, ["--state", "--limit"]);
-      const state = opts["--state"] || "";
-      if (state && !["pending", "processing", "ready", "error"].includes(state)) failUsage();
-      const limit = opts["--limit"] ? positive(opts["--limit"], 1000) : 100;
-      printRows(rows(`SELECT id,title,state,attempts,error FROM episodes
-        WHERE (?='' OR state=?) ORDER BY rowid DESC LIMIT ?`, state, state, limit),
-      ["id", "title", "state", "attempts", "error"]);
-    } else if (operation === "submit") {
-      exactly(1);
-      if (!videoId(rest[0])) throw new Error("Submit a single HTTPS YouTube video URL");
-      printOne(await json("/submit", { url: rest[0] }));
-    } else if (operation === "status") {
-      exactly(1);
-      printOne(await json(`/jobs/${youtubeId(rest[0])}`));
-    } else if (operation === "retry") {
-      exactly(1);
-      const video = youtubeId(rest[0]);
-      const job = await json(`/jobs/${video}`);
-      if (job.state !== "error") throw new Error(`YouTube job is ${job.state}; only failed jobs need retry`);
-      printOne(await json("/submit", { url: `https://www.youtube.com/watch?v=${video}` }));
-    } else if (operation === "transcript") {
-      exactly(1);
-      process.stdout.write(await (await request(`${prefix}/transcripts/${youtubeId(rest[0])}.vtt`)).text());
-    } else if (operation === "wait") {
-      if (rest.length < 1 || rest.length > 2) failUsage();
-      const video = youtubeId(rest[0]);
-      const timeout = rest[1] ? positive(rest[1], 86400) : 3600;
-      await waitFor(video, timeout, () => one("SELECT id,state,error FROM episodes WHERE id=?", video));
-    } else failUsage();
+  if (group === "kindle" && operation === "config") {
+    exactly(0);
+    const base = (variables.PODCAST_BASE_URL || "").replace(/\/$/, "");
+    if (!base || !variables.PODCAST_DEVICE_TOKEN || !variables.PODCAST_CLIENT_TOKEN) {
+      throw new Error("Set PODCAST_BASE_URL, PODCAST_DEVICE_TOKEN and PODCAST_CLIENT_TOKEN");
+    }
+    console.log(JSON.stringify({
+      queueUrl: `${base}${prefix}/queue.xml`,
+      queueToken: variables.PODCAST_DEVICE_TOKEN,
+      transcriptApi: `${new URL(base).origin}/transcript?key=${encodeURIComponent(variables.PODCAST_CLIENT_TOKEN)}`
+    }, null, 2));
     return;
   }
-  if (group === "podcast") {
-    if (operation === "list") {
-      const opts = flags(rest, ["--state", "--limit"]);
-      const state = opts["--state"] || "";
-      if (state && !["pending", "processing", "ready", "error"].includes(state)) failUsage();
-      const limit = opts["--limit"] ? positive(opts["--limit"], 1000) : 100;
-      printRows(rows(`SELECT id,show,title,state,attempts,error FROM podcast_episodes
-        WHERE (?='' OR state=?) ORDER BY rowid DESC LIMIT ?`, state, state, limit),
-      ["id", "show", "title", "state", "attempts", "error"]);
-    } else if (operation === "submit") {
-      exactly(1);
-      if (!podcastPageUrl(rest[0])) throw new Error("Submit a public HTTPS podcast episode page URL");
-      printOne(await json("/podcast/submit", { url: rest[0] }));
-    } else if (operation === "status") {
-      exactly(1);
-      printOne(await json(`/podcast/jobs/${id(rest[0])}`));
-    } else if (operation === "retry") {
-      exactly(1);
-      const item = await json(`/podcast/jobs/${id(rest[0])}`);
-      if (item.state !== "error") throw new Error(`Podcast job is ${item.state}; only failed jobs need retry`);
-      printOne(await json("/podcast/submit", { url: item.source }));
-    } else if (operation === "wait") {
-      if (rest.length < 1 || rest.length > 2) failUsage();
-      const episodeId = id(rest[0]);
-      const timeout = rest[1] ? positive(rest[1], 86400) : 3600;
-      await waitFor(episodeId, timeout, () => one("SELECT id,state,error FROM podcast_episodes WHERE id=?", episodeId));
-    } else if (operation === "feed") {
-      exactly(0);
-      console.log(`${variables.PODCAST_BASE_URL?.replace(/\/$/, "")}/${key}/podcast/feed.xml`);
-    } else failUsage();
-    return;
-  }
+  if (group === "youtube") return savedMedia(youtube);
+  if (group === "podcast") return savedMedia(podcast);
   failUsage();
 }
 

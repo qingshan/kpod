@@ -207,11 +207,11 @@ def encode(frames, composed, stem):
     return mp4, gif
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--select", help="comma-separated label prefixes to include")
     parser.add_argument("--no-wide", action="store_true", help="skip the 16:9 cut")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if not shutil.which("ffmpeg"):
         sys.exit("error: ffmpeg is required to encode the demo")
     frames = load_storyboard(args.select)

@@ -23,4 +23,7 @@ fi
 
 pkg_install
 
+# A page left open in the background would keep running the old version.
+lipc-set-prop com.lab126.appmgrd stop "app://$APP_ID" 2>/dev/null || true
+
 echo "kpod installed. Open kpod from Home to browse episodes and play your queue."

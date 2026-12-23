@@ -7,6 +7,8 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use kpodd::store::write_atomic;
+
 const EVENT_BYTES: usize = 16;
 const EV_KEY: u16 = 1;
 const KEY_PAGE_FORWARD: u16 = 104;
@@ -18,10 +20,7 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 pub(super) fn spawn() {
     std::thread::spawn(|| {
         if let Err(err) = watch() {
-            kpodd::sync::log_line(
-                Path::new(kpodd::LOG_PATH),
-                &format!("page buttons unavailable: {err}"),
-            );
+            super::log(&format!("page buttons unavailable: {err}"));
         }
     });
 }
@@ -50,12 +49,5 @@ fn watch() -> std::io::Result<()> {
 fn publish(dir: i32) {
     let seq = SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     let body = format!("{{\"seq\":{seq},\"dir\":{dir}}}\n");
-    let path = Path::new(NAV_PATH);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, body).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
-    }
+    let _ = write_atomic(Path::new(NAV_PATH), body);
 }

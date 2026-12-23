@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" xmlns:podcast="https://podcastindex.org/namespace/1.0">
+<channel>
+  <title>My Podcast Episodes</title>
+  <link>https://kpod.example/private/podcast/feed.xml</link>
+  <description>Saved podcast episodes with timed transcripts.</description>
+  <language>en</language>
+  <item>
+    <title>A &amp; B</title>
+    <guid isPermaLink="false">podcast:aaaaaaaaaaaaaaaaaaaaaaaa</guid>
+    <link>https://podcasts.example/episodes/one</link>
+    <description>Podcast episode</description>
+    <pubDate>Sat, 10 Oct 2026 00:00:00 GMT</pubDate>
+    <itunes:author>Example Show</itunes:author>
+    <itunes:duration>77</itunes:duration>
+    <enclosure url="https://kpod.example/private/podcast/media/aaaaaaaaaaaaaaaaaaaaaaaa.mp3" length="1234" type="audio/mpeg"/>
+    <podcast:transcript url="https://kpod.example/private/podcast/transcripts/aaaaaaaaaaaaaaaaaaaaaaaa.vtt" type="text/vtt"/>
+  </item>
+  <item>
+    <title>Second</title>
+    <guid isPermaLink="false">podcast:bbbbbbbbbbbbbbbbbbbbbbbb</guid>
+    <link>https://podcasts.example/episodes/two</link>
+    <description>From R&amp;D</description>
+    <pubDate>Fri, 09 Oct 2026 23:59:59 GMT</pubDate>
+    <itunes:author>R&amp;D</itunes:author>
+    <itunes:duration>60</itunes:duration>
+    <enclosure url="https://kpod.example/private/podcast/media/bbbbbbbbbbbbbbbbbbbbbbbb.mp3" length="2000" type="audio/mpeg"/>
+    <podcast:transcript url="https://kpod.example/private/podcast/transcripts/bbbbbbbbbbbbbbbbbbbbbbbb.vtt" type="text/vtt"/>
+  </item>
+</channel>
+</rss>

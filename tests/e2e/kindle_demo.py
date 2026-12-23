@@ -23,8 +23,7 @@ import time
 from pathlib import Path
 
 from geometry import find_transport, window_rule_present
-from kindle_lib import ROOT
-from kpod_e2e import KpodE2E
+from kindle_lib import ROOT, KpodE2E
 
 FRAMES = ROOT / "target/demo/frames"
 STORYBOARD = ROOT / "target/demo/frames.json"
@@ -39,47 +38,49 @@ STORY = [
      "detail": "A podcast player for a jailbroken Kindle."},
     {"label": "02-transcript", "caption": "Player and transcript", "dwell": 3000,
      "headline": "Listen and read",
-     "detail": "Play, pause, skip 15 seconds, and connect a Bluetooth speaker. Sentence cues follow playback."},
+     "detail": "The transcript follows along as you listen. Spoken Word makes speech clearer."},
     {"label": "03-up-next", "caption": "Up next", "dwell": 3000, "panel": "upnext",
      "headline": "Up next",
-     "detail": "The queue shows download state, playback, position numbers, and removal controls."},
+     "detail": "Play, move, or remove any episode. The next one starts when one ends."},
     {"label": "04-position", "caption": "Choose queue position", "dwell": 2500,
      "headline": "Arrange the queue",
      "detail": "Tap a position number to choose where an episode plays next."},
     {"label": "05-explore", "caption": "Explore episodes", "dwell": 3000, "panel": "explore",
      "headline": "Explore",
-     "detail": "Browse up to 100 search results in pages. The plus button prepares an episode for the queue."},
+     "detail": "Browse episodes from all your shows. Tap plus to add one to the queue."},
     {"label": "06-pages", "caption": "Choose a results page", "dwell": 2300,
      "headline": "Jump to a page",
-     "detail": "Page selection uses the loaded results, without another server query."},
+     "detail": "Tap the page number, turn pages with the buttons, or swipe."},
     {"label": "07-feeds", "caption": "Filter by show", "dwell": 2700,
-     "headline": "Subscribed shows",
-     "detail": "Choose a feed to narrow Explore. The selected feed is highlighted."},
+     "headline": "Your shows",
+     "detail": "Choose a show to see only its episodes."},
     {"label": "08-filtered", "caption": "Episodes from one show", "dwell": 2700,
      "headline": "One show at a time",
-     "detail": "Public feeds and submitted YouTube or podcast episodes share the catalog."},
+     "detail": "Browse a show's episodes and add the ones you want."},
     {"label": "09-search", "caption": "Search episodes", "dwell": 2700,
-     "headline": "Search the catalog",
-     "detail": "Search matches episode titles and descriptions across subscribed feeds."},
+     "headline": "Search",
+     "detail": "Find episodes by title or show."},
     {"label": "10-compact", "caption": "Compact player", "dwell": 2700, "panel": "compact",
      "headline": "More reading room",
-     "detail": "Compact view folds the player header away to make room for transcript text."},
-    {"label": "11-queue", "kind": "card", "dwell": 2500,
-     "subtitle": "A ready-to-play queue",
-     "lines": ["Transcribe before adding", "Download queued audio automatically", "Group episodes by show in the feed"],
-     "headline": "Prepared ahead",
-     "detail": "The server prepares transcripts before publishing queue entries; the Kindle downloads their audio."},
-    {"label": "12-ingest", "kind": "card", "dwell": 2500,
-     "subtitle": "Make your own podcast feeds",
-     "lines": ["Submit YouTube or podcast episode links", "Auto-sync feeds or use the CLI", "Search and queue on Kindle"],
-     "headline": "One listening library",
-     "detail": "The CLI manages feeds, submitted episodes, queue entries, and transcripts."},
+     "detail": "Compact view hides the title and progress to fit more transcript."},
+    {"label": "11-opml", "kind": "card", "dwell": 3000,
+     "subtitle": "Works with your OPML file",
+     "lines": ["Copy your subscriptions over USB", "Check for new episodes in Explore",
+               "No account or server needed"],
+     "headline": "Bring your podcasts",
+     "detail": "Export an OPML file from your podcast app and copy it to the Kindle."},
+    {"label": "12-server", "kind": "card", "dwell": 3000,
+     "subtitle": "Or run your own server",
+     "lines": ["Find new episodes automatically", "Generate missing transcripts",
+               "Save YouTube videos as episodes"],
+     "headline": "Do more with a server",
+     "detail": "An optional server updates your shows and transcribes episodes before you listen."},
     {"label": "13-end", "kind": "card", "dwell": 2200,
      "subtitle": "kpod",
      "lines": ["Captured on a Kindle Oasis"],
-     "footer": "kpod.qingshan.dev",
+     "footer": "github.com/qingshan/kpod",
      "headline": "kpod",
-     "detail": "Playback, search, queue, and transcript on Kindle."},
+     "detail": "Listen and read along on your Kindle."},
 ]
 
 
@@ -182,6 +183,8 @@ class Capture:
                   and "playing" in state, timeout=40)
         if page.snapshot().get("phase") == "syncing":
             raise AssertionError("kpod is syncing; record the tour after it is idle")
+        if not page.snapshot().get("queueMode"):
+            raise AssertionError("the tour's feed picker taps need the server queue (queueUrl)")
         deadline = time.monotonic() + 40
         image = page.device.screenshot()
         while time.monotonic() < deadline:
@@ -262,7 +265,7 @@ class Capture:
         raise last
 
     def shot(self, stop):
-        path = self.page.screenshot_file(FRAMES / (stop["label"] + ".png"), settle=SETTLE)
+        path = self.page.screenshot(FRAMES / (stop["label"] + ".png"), settle=SETTLE)
         self.accept(stop, path.read_bytes())
 
     def restore_compact(self):
@@ -369,12 +372,12 @@ class Capture:
         print("captured", len(self.frames), "frames in", FRAMES)
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--only", help="comma-separated label prefixes to capture")
     parser.add_argument("--from", dest="start_from", help="resume at this label prefix")
     parser.add_argument("--list", action="store_true", help="print the storyboard and exit")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.list:
         for index, stop in enumerate(STORY):
             print("{:02d}  {:16} {}".format(

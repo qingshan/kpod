@@ -1,15 +1,16 @@
 [Unit]
-Description=kpod transcript Whisper runner for celld
+Description=kpod transcript Whisper runner
 After=network-online.target
 Wants=network-online.target
 
 [Service]
+# Set User, WorkingDirectory, and PATH (to find Node.js 24+) for your machine.
 Type=simple
-User=qingshan
-WorkingDirectory=/srv/kpod-transcript-celld
-Environment=PATH=/home/qingshan/.local/share/mise/installs/node/24.21.0/bin:/usr/local/bin:/usr/bin:/bin
+User=kpod
+WorkingDirectory=/srv/kpod
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
 EnvironmentFile=/etc/kpod-transcript-runner.env
-ExecStart=/home/qingshan/.local/share/mise/installs/node/24.21.0/bin/node --import tsx internal/runner.ts
+ExecStart=/usr/bin/env node --import tsx internal/runner.ts
 Restart=always
 RestartSec=10
 

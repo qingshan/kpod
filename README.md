@@ -1,166 +1,186 @@
 # kpod
 
-## A podcast player for an e-ink Kindle.
+A podcast player for a jailbroken Kindle. Listen over Bluetooth while the
+transcript follows along on the e-ink screen.
 
-kpod turns a jailbroken Kindle into a podcast player. In personal queue mode,
-`kpod.qingshan.dev` indexes subscribed feeds, prepares transcripts, and
-publishes a private queue feed. The Kindle downloads MP3 episodes and plays
-them through a paired Bluetooth speaker. The page shows the episode, queue,
-and a transcript that follows playback, with controls laid out for an e-ink
-screen. It targets a Kindle Oasis 10th generation (`kindlehf`, firmware 5.16.x)
-with [KPM](https://github.com/KindleModding/KPM) installed.
+![kpod on a Kindle Oasis: player, transcript, queue, and episode search](docs/kpod-demo.gif)
 
-![kpod feature tour](docs/kpod-demo.gif)
+- **Read while you listen.** The current sentence is underlined as it is spoken.
+- **Clearer speech.** The Spoken Word equalizer cuts rumble and softens hiss.
+- **Plays with the screen off.** The Kindle stays awake only while audio plays.
+- **Keeps your place** in every queued episode.
+- **Works with your OPML file.** No account or server needed.
+- **Does more with [your own server](#optional-run-your-own-server)**, such as
+  automatic updates and generated transcripts.
 
-The demo is captured from a real Kindle Oasis. It shows the player and
-transcript, queue and position picker, Explore search, page and feed pickers,
-and Compact view. It also explains episode submission and queue preparation.
+## Will it work on my Kindle?
 
-## What you need
+You need:
 
-- A KPM-compatible jailbroken Kindle.
-- A kpod `.kpkg` built for `kindlehf`.
-- Wi-Fi, for feeds, episodes, and transcripts.
-- A paired Bluetooth speaker or headphones. Pair it in Kindle Settings.
-  The player can reconnect that speaker; it does not pair a new one.
-- An OPML file or shows subscribed through the server queue CLI.
+- A **jailbroken Kindle with [KPM](https://github.com/KindleModding/KPM)**. kpod
+  is built for the `kindlehf` platform and designed for the Kindle Oasis 10th
+  generation with firmware 5.16.x. Other models are untested.
+- A **Bluetooth speaker or headphones**.
+- **Wi-Fi** to download episodes. Downloaded episodes play offline.
+- Your podcast subscriptions as an **OPML file**, which most podcast apps can
+  export.
 
-kpod plays MP3 episodes. Other enclosures can appear in Explore and are
-marked unavailable.
+kpod plays MP3 episodes only. Other formats are marked `mp3 only`.
 
 ## Install
 
-Install the `.kpkg` with KPM, then open **kpod** from the Kindle Home screen.
+1. In the Kindle's search bar, add the package catalog. You only do this once:
 
-```text
-;kpm install kpod
-```
+   ```text
+   ;kpm add-repo https://kindle.qingshan.dev/repo/manifest.v2.json
+   ```
 
-To start from an OPML export, copy it to:
+2. Install kpod:
 
-```text
-/mnt/us/kpod/var/subscriptions.opml
-```
+   ```text
+   ;kpm install kpod
+   ```
 
-For a server queue, add or remove shows and refresh their feeds from the
-repository with `./tools/kpod-transcript/kpod.sh feeds`. Run `kpod.sh help`
-for all feed, queue, transcript, and submitted-episode commands.
+3. Pair your speaker or headphones in the Kindle's Bluetooth settings.
+4. Open **kpod** from Home.
 
-To use the prepared queue, set `queueUrl` to the private `/queue.xml` URL and
-`queueToken` to the separate device token in `/mnt/us/kpod/var/config.json`.
-The Kindle then syncs that one feed, searches the server catalog, and sends
-Add, Remove, and Move actions to the server. An added episode shows
-**Preparing transcript** until a feed transcript has been cached or Whisper
-finishes one; only ready episodes appear in the playing queue. New episodes
-enter position 2 while the first episode is in progress, including when
-paused, and position 1 when it is unplayed or finished. The local OPML and
-downloads remain on the Kindle so switching back does not erase them.
+## Add your podcasts
 
-## Listening
+1. Connect the Kindle to your computer by USB.
+2. Copy your OPML file to the `kpod/var` folder on the Kindle drive, and name it
+   `subscriptions.opml`.
+3. Eject the Kindle and open kpod.
+4. Tap **Explore** (the magnifier), then **Check for new episodes**.
 
-The player shows the episode title, the show name, a progress bar, and the
-played time next to the episode length.
+kpod adds each show's latest episode to Up next and downloads the queue. The
+first check can take a while if you follow many shows.
 
-| Control | Action |
+### Get new episodes
+
+kpod does not check your shows by itself. When you want new episodes, open
+**Explore**, tap **All feeds**, then **Check for new episodes**.
+
+You cannot start playback during a check, and you need to pause before starting
+one. To end a check early, tap **All feeds**, then **Stop**. The next check
+downloads whatever is missing.
+
+### Change your shows
+
+Replace `subscriptions.opml` with a new export, then check for new episodes.
+Episodes from shows you removed can still appear in Explore and Up next.
+
+## Listen
+
+Tap the Bluetooth button to connect your speaker, then tap Play. The next
+episode in the queue starts when one ends.
+
+| Button | What it does |
 | --- | --- |
-| Rewind / forward | Skip 15 seconds |
-| Play | Play or pause the current episode |
-| Bluetooth | Connect the paired speaker, or disconnect it |
-| Up next | The play queue |
-| Explore | Search episodes and filter by show |
-| Compact | Hide the title and progress row |
+| Rewind / forward | Skips 15 seconds |
+| Play | Plays or pauses |
+| Bluetooth | Connects or disconnects your paired speaker |
+| Sliders | Turns Spoken Word on or off |
+| List (Up next) | Shows the queue; tap again for the transcript |
+| Magnifier (Explore) | Finds episodes; tap again for the transcript |
+| Arrows (Compact) | Hides the title and progress to fit more transcript |
 
-The line under the player is the transcript. It follows playback. The
-highlighted sentence is underlined. Feed transcripts (plain text, WebVTT,
-SRT, or JSON) are used when the feed provides one.
+**Turn pages** with the page buttons or a swipe, in the transcript, queue, and
+search results. Turning a transcript page stops it following the audio; tap
+**Follow** to catch up.
 
-While audio is playing, kpod defers system suspend after the screen saver
-appears. The screen can stay off during playback. Stopping playback releases
-the deferral; a crashed player leaves at most a 30-second deferral.
+**Change the queue** in Up next. Tap an episode's number to move it, its play
+button to switch to it, or the trash icon to remove it.
 
-A status message sits under the buttons and does not move them. It is hidden
-when there is nothing to report.
+**Find episodes** in Explore. Search by episode or show, or tap **All feeds** to
+pick one show. Tap **+** to add an episode to the queue.
 
-## Transcript service
+**Transcripts** appear when the podcast publishes one. For other episodes, your
+own server can generate them.
 
-Leave `transcriptApi` empty in `/mnt/us/kpod/var/config.json` and kpod only
-uses transcripts from the feed. To generate the rest, point it at a service
-that speaks this contract:
+## Optional: run your own server
 
-```text
-GET {transcriptApi}?url={audio}&id={episode}
+You do not need a server to listen to podcasts. Here is what one adds:
+
+| | OPML file only | With your server |
+| --- | --- | --- |
+| New episodes | When you tap **Check for new episodes** | Found every 15 minutes |
+| Transcripts | Only if the podcast publishes one | Also generated, in English |
+| Changing shows | Replace the OPML file over USB | Run a command on your computer |
+| YouTube videos and single episode pages | No | Yes, as private feeds |
+
+You need a Linux machine that can transcribe audio, a domain name, and some
+comfort with the command line. The
+[server setup guide](tools/kpod-transcript/README.md) covers everything, and
+ends by printing the [settings](#settings) to put on your Kindle.
+
+You can also keep your OPML file and use the server only for transcripts:
+
+| Use the server for | Set |
+| --- | --- |
+| Shows, queue, and transcripts | `queueUrl`, `queueToken`, and `transcriptApi` |
+| Transcripts only | `transcriptApi` |
+
+With the server's queue, an episode you add shows **Preparing transcript** and
+joins Up next when the transcript is ready. Your OPML file stays on the Kindle
+but is not used. To go back to it, clear `queueUrl` and restart the Kindle.
+
+## Settings
+
+Settings are in `kpod/var/config.json` on the Kindle drive. Create the file if
+it is missing, and include only the settings you want to change. **Restart the
+Kindle** afterward.
+
+```json
+{
+  "maxEpisodes": 20,
+  "queueUrl": "",
+  "queueToken": "",
+  "transcriptApi": ""
+}
 ```
 
-- `200` with WebVTT, SRT, JSON, or plain text: the transcript is ready.
-- `503`: still working. kpod keeps asking and shows it when it arrives.
-- `502`: the job failed.
+| Setting | Meaning |
+| --- | --- |
+| `maxEpisodes` | Stops adding new episodes automatically once the queue is this long, and limits how many downloads are kept. Queued episodes are never deleted. Default: 20 |
+| `queueUrl` | Your server's private queue address |
+| `queueToken` | Your server's device token, needed to change the queue |
+| `transcriptApi` | Your server's transcript address, including its key |
 
-The TypeScript [`tools/kpod-transcript/`](tools/kpod-transcript/) service runs
-on [celld](https://github.com/denoland/celld). A Durable Object stores jobs and
-cached WebVTT; a runner on your server pulls jobs and runs
-[whisper.cpp](https://github.com/ggerganov/whisper.cpp). It accepts audio URLs
-and Apple Podcasts episode pages. See the service README for setup, deployment,
-and the Kindle `transcriptApi` URL.
+The server addresses and token are private. Do not share this file.
 
-The same tool can create a private YouTube podcast: submit a video URL with
-`./tools/kpod-transcript/submit-youtube.sh`, and the runner downloads audio,
-transcribes it, and publishes an MP3, WebVTT, and RSS item. See the
-[YouTube podcast setup](tools/kpod-transcript/README.md#private-youtube-podcast).
-It can also publish individual podcast episode pages into **My Podcast
-Episodes**; see [submitted podcast episodes](tools/kpod-transcript/README.md#submitted-podcast-episodes).
-The publisher also hosts the personal queue API and private RSS feed; see its
-[queue setup](tools/kpod-transcript/README.md#prepared-playing-queue).
+## Update or uninstall
 
-## Storage and upgrades
+To update, run `;kpm install kpod` again. Your subscriptions, settings, queue,
+and downloads are kept.
 
-Subscriptions, config, the catalog, and the queue live in `/mnt/us/kpod/var/`.
-Episode files live in `/mnt/us/kpod/episodes/`. Both survive a kpod upgrade.
-Back them up before a Kindle reset.
-
-KPM reinstalls a package only when its version changes.
+To uninstall, run `;kpm uninstall kpod`. **This deletes everything in the
+Kindle's `kpod` folder**, including subscriptions and downloads. Copy
+`kpod/var/` to your computer first if you want to keep them.
 
 ## Troubleshooting
 
-- Empty queue: confirm the configured feeds and Wi-Fi connection.
-- `mp3 only`: that enclosure is not MP3.
-- No sound: the speaker must be paired in Kindle Settings. Use the Bluetooth
-  button to connect it, then play again. If the Kindle reports the speaker
-  is not in range, disconnect it from other devices and power-cycle it.
-- A stale screen: reopen kpod from Home. That restarts the background service.
+| Problem | Try this |
+| --- | --- |
+| No episodes in Explore or Up next | Turn on Wi-Fi and [check for new episodes](#get-new-episodes). |
+| No **Check for new episodes** button | [Update kpod](#update-or-uninstall) to 0.6.29 or later. The button is hidden when you use a server's queue. |
+| "no subscriptions yet" | Check that `kpod/var/subscriptions.opml` exists, has exactly that name, and is an OPML export. |
+| "shows could not be checked" | Check Wi-Fi and try again. If it keeps happening, a show's address in the OPML file may be out of date. |
+| "busy - stop sync before playing" | Wait for the check to finish, or tap **All feeds**, then **Stop**. |
+| "Pair a speaker in Kindle settings first." | kpod connects speakers but cannot pair them. Pair yours in Kindle settings. |
+| "Could not reach the speaker." | Turn the speaker off and on, and disconnect it from other devices. |
+| "No text transcript for this episode." | The podcast does not publish one. [Your own server](#optional-run-your-own-server) can generate it. |
+| A changed setting has no effect, or the screen is stuck | Restart the Kindle. |
 
-## Build
+Still stuck? [Open an issue](https://github.com/qingshan/kpod/issues) with your
+Kindle model, firmware version, and the last lines of `kpod/var/sync_log.txt`.
+Remove any private addresses from the log first.
 
-```sh
-just toolchain   # once: kindlehf gcc and a liblipc link stub
-just test        # host tests; does not link the Kindle daemon
-just package     # dist/kpod_<version>_kindlehf.kpkg
-```
+## For developers
 
-`just package x.y.z` sets the package version. The daemon links `liblipc`,
-which exists only on the Kindle, so `cargo build` of `kpodd` on the host is
-not a supported check. `cargo test -p kpod --lib` runs the portable logic.
-
-`just publish` uploads the package to a KPM catalog. The default remote is
-`https://github.com/qingshan/kindle.git`. Override it with
-`KINDLE_CATALOG_REPO`. A private catalog needs `KINDLE_CATALOG_TOKEN`.
-
-`just e2e` runs the host page suite. It does not need a Kindle. `just demo`
-records a tour of the installed player and encodes `dist/demo/kpod-demo.mp4`.
-The README tour is `docs/kpod-demo.gif`, copied from that render. The Kindle
-SSH host is `kindle`; override it with `KINDLE_E2E_HOST`. The tour does not
-sync, play, or edit the queue. See [docs/e2e.md](docs/e2e.md).
+See the [development guide](docs/development.md) to build, test, and publish
+kpod, or to write your own transcript service.
 
 ## License
 
-Code is MIT. See [LICENSE](LICENSE).
-
-The player icons use JetBrains Mono Nerd Font, which is covered by the
-[SIL Open Font License](kpm/waf/fonts/OFL.txt), not the MIT license.
-
-## Publishing
-
-Build with `just package <version>` and upload the `.kpkg` to the matching
-GitHub Release (`v<version>`). Then run `just publish <version>` to update
-the shared KPM catalog with the release download URL. Package archives stay
-in GitHub Releases; only their URLs are stored in the catalog. The release
-workflow can update the catalog when `KINDLE_CATALOG_TOKEN` is configured.
+[MIT](LICENSE). The player icons use JetBrains Mono Nerd Font, under the
+[SIL Open Font License](kpm/waf/fonts/OFL.txt).

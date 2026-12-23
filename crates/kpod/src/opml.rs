@@ -4,8 +4,9 @@
 //! subscription (nested outlines are walked recursively — that's how
 //! Apple/Google podcast exports group feeds), and duplicates are dropped
 //! keeping the first occurrence. `httpUsername`/`httpPassword` attributes are
-//! ignored (v1 has no feed auth).
+//! ignored: feeds that need a login are not supported.
 
+use crate::store;
 use roxmltree::Node;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -86,14 +87,10 @@ pub fn add_subscription(
             title.chars().take(200).collect()
         }
     };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
-    }
     if !path.exists() {
-        write_atomic(
+        store::write_atomic(
             path,
-            &render_opml(&[FeedSpec {
+            render_opml(&[FeedSpec {
                 title,
                 url: url.to_string(),
             }]),
@@ -127,7 +124,7 @@ pub fn add_subscription(
         });
         render_opml(&feeds)
     };
-    write_atomic(path, &updated)?;
+    store::write_atomic(path, updated)?;
     Ok(SubscribeResult::Added)
 }
 
@@ -166,14 +163,6 @@ fn xml_escape(text: &str) -> String {
         }
     }
     out
-}
-
-fn write_atomic(path: &std::path::Path, body: &str) -> Result<(), String> {
-    let tmp = path.with_extension("opml.tmp");
-    std::fs::write(&tmp, body).map_err(|e| format!("write {}: {}", tmp.display(), e))?;
-    std::fs::rename(&tmp, path)
-        .map_err(|e| format!("rename {} -> {}: {}", tmp.display(), path.display(), e))?;
-    Ok(())
 }
 
 #[cfg(test)]

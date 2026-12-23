@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { podcastPageId } from "./podcast-process.ts";
 
 test("submitted episode downloads MP3 and prepares a timed transcript", async () => {
   const folder = await mkdtemp(join(tmpdir(), "kpod-podcast-submit-"));
@@ -31,18 +30,14 @@ const args = process.argv.slice(2);
 fs.writeFileSync(args[args.indexOf("-of") + 1] + ".vtt", "WEBVTT\\n\\n00:00:00.000 --> 00:00:02.000\\nSample transcript.\\n");
 `, { mode: 0o755 });
     const url = "https://podcasts.example/episodes/sample";
-    const id = podcastPageId(url);
-    const result = spawnSync(process.execPath, ["--import", "tsx", "internal/podcast-process.ts", id,
-      Buffer.from(url).toString("base64url")], { cwd: process.cwd(), encoding: "utf8", timeout: 30_000,
-      env: { ...process.env, PODCAST_WORK_DIR: folder, PODCAST_YTDLP: downloader, KTR_WHISPER: whisper,
-        TEST_AUDIO: audio } });
-    assert.equal(result.status, 0, result.stderr);
-    const metadata = JSON.parse(result.stdout);
-    assert.equal(metadata.id, id);
-    assert.equal(metadata.show, "Example Show");
-    assert.equal(metadata.title, "A sample episode");
-    assert.ok(metadata.duration >= 1 && metadata.duration <= 3);
-    assert.equal(metadata.bytes, (await stat(join(folder, `podcast-${id}`, "audio.mp3"))).size);
-    assert.match(await readFile(join(folder, `podcast-${id}`, "transcript.vtt"), "utf8"), /Sample transcript/);
+    // The tools are read from the environment when the module loads.
+    Object.assign(process.env, { PODCAST_YTDLP: downloader, KTR_WHISPER: whisper, TEST_AUDIO: audio });
+    const { podcastPageId, processPodcastPage } = await import("./podcast-process.ts");
+    const result = await processPodcastPage(podcastPageId(url), url, folder);
+    assert.equal(result.credit, "Example Show");
+    assert.equal(result.title, "A sample episode");
+    assert.ok(result.duration >= 1 && result.duration <= 3);
+    assert.equal(result.bytes, (await stat(join(folder, "audio.mp3"))).size);
+    assert.match(result.vtt, /Sample transcript/);
   } finally { await rm(folder, { recursive: true, force: true }); }
 });

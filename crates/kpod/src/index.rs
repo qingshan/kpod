@@ -1,9 +1,8 @@
 //! Persistent episode index at `/mnt/us/kpod/var/index.json`: one entry
-//! per downloaded episode, so titles/dates/sizes survive a disk re-scan (the
-//! WAF renders from this, and the retention cap evicts from it). `load` is
-//! lenient (missing/corrupt file => empty index, rebuilt on the next save);
-//! `save` is atomic (tmp + rename).
+//! per downloaded episode, so titles/dates/sizes survive a disk re-scan and the
+//! retention cap can evict from it. A missing or corrupt file is an empty index.
 
+use crate::store;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -12,8 +11,7 @@ use std::path::Path;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct IndexedEpisode {
-    /// URL-safe id (feed-id + "_" + file name); used in the WAF's playback
-    /// URL and the `episode_delete` op.
+    /// URL-safe id (feed-id + "_" + file name), or the server queue id.
     pub id: String,
     /// Feed display title.
     pub feed: String,
@@ -35,23 +33,11 @@ impl IndexedEpisode {
 
 /// Read the index; a missing or corrupt file yields an empty index.
 pub fn load(path: &Path) -> Vec<IndexedEpisode> {
-    let Ok(text) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    serde_json::from_str(&text).unwrap_or_else(|_| Vec::new())
+    store::load_json(path)
 }
 
-/// Write the index atomically (`path + ".tmp"`, then rename).
 pub fn save(path: &Path, entries: &[IndexedEpisode]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
-    }
-    let json = serde_json::to_string_pretty(entries).map_err(|e| e.to_string())?;
-    let tmp = std::path::PathBuf::from(format!("{}.tmp", path.display()));
-    fs::write(&tmp, json).map_err(|e| format!("write {}: {}", tmp.display(), e))?;
-    fs::rename(&tmp, path)
-        .map_err(|e| format!("rename {} -> {}: {}", tmp.display(), path.display(), e))?;
-    Ok(())
+    store::save_json(path, entries)
 }
 
 /// URL-safe id for a downloaded episode file.
@@ -69,61 +55,29 @@ pub fn sync_with_disk(root: &Path, entries: Vec<IndexedEpisode>) -> Vec<IndexedE
 }
 
 /// Apply the global retention cap: keep the newest `max` episodes across ALL
-/// feeds (sorted by publish date desc, falling back to download time),
-/// deleting the evicted files. Returns the number of episodes removed.
+/// feeds (by publish date, then download time) and delete the evicted files.
+/// Ids in `protect` (the play queue) are always kept and count toward `max`.
+/// Returns the kept entries and the number removed.
 pub fn apply_cap(
-    root: &Path,
-    entries: Vec<IndexedEpisode>,
-    max: u64,
-) -> (Vec<IndexedEpisode>, usize) {
-    apply_cap_protecting(root, entries, max, &HashSet::new())
-}
-
-/// Like [`apply_cap`], but never deletes ids in `protect` (the play queue).
-pub fn apply_cap_protecting(
     root: &Path,
     entries: Vec<IndexedEpisode>,
     max: u64,
     protect: &HashSet<String>,
 ) -> (Vec<IndexedEpisode>, usize) {
-    let mut protected = Vec::new();
-    let mut rest = Vec::new();
-    for e in entries {
-        if protect.contains(&e.id) {
-            protected.push(e);
-        } else {
-            rest.push(e);
-        }
-    }
-    if protected.len() as u64 >= max {
-        let kept_paths: HashSet<&str> = protected.iter().map(|e| e.file.as_str()).collect();
-        let mut removed = 0;
-        for e in rest {
-            if !kept_paths.contains(e.file.as_str()) {
-                let _ = fs::remove_file(e.abs_path(root));
-            }
-            removed += 1;
-        }
-        return (protected, removed);
-    }
-    let keep_rest = (max as usize).saturating_sub(protected.len());
+    let (mut kept, mut rest): (Vec<_>, Vec<_>) =
+        entries.into_iter().partition(|e| protect.contains(&e.id));
     rest.sort_by_cached_key(|e| std::cmp::Reverse((e.pub_date.unwrap_or(0), e.downloaded_at)));
-    let mut removed = 0;
-    let mut evicted = Vec::new();
-    while rest.len() > keep_rest {
-        if let Some(entry) = rest.pop() {
-            evicted.push(entry);
-            removed += 1;
+    let room = (max as usize).saturating_sub(kept.len()).min(rest.len());
+    let evicted = rest.split_off(room);
+    kept.extend(rest);
+    // A queued episode can share its file with an evicted entry.
+    let kept_files: HashSet<&str> = kept.iter().map(|e| e.file.as_str()).collect();
+    for e in &evicted {
+        if !kept_files.contains(e.file.as_str()) {
+            let _ = fs::remove_file(e.abs_path(root));
         }
     }
-    protected.extend(rest);
-    let kept_paths: HashSet<&str> = protected.iter().map(|e| e.file.as_str()).collect();
-    for entry in evicted {
-        if !kept_paths.contains(entry.file.as_str()) {
-            let _ = fs::remove_file(entry.abs_path(root));
-        }
-    }
-    (protected, removed)
+    (kept, evicted.len())
 }
 
 #[cfg(test)]
@@ -180,7 +134,7 @@ mod tests {
             fs::write(e.abs_path(&root), b"x").unwrap();
         }
         save(&path, &entries).unwrap();
-        let (kept, removed) = apply_cap(&root, load(&path), 2);
+        let (kept, removed) = apply_cap(&root, load(&path), 2, &HashSet::new());
         assert_eq!(removed, 1);
         let ids: Vec<&str> = kept.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, ["new", "mid"]);
@@ -199,7 +153,7 @@ mod tests {
         queued.file = old.file.clone();
         fs::write(old.abs_path(&root), b"mp3").unwrap();
         let protect = HashSet::from(["queue".to_string()]);
-        let (kept, _) = apply_cap_protecting(&root, vec![old, queued], 1, &protect);
+        let (kept, _) = apply_cap(&root, vec![old, queued], 1, &protect);
         assert_eq!(kept.len(), 1);
         assert!(kept[0].abs_path(&root).is_file());
         let _ = fs::remove_dir_all(dir);
@@ -211,7 +165,7 @@ mod tests {
         let root = dir.join("episodes");
         fs::create_dir_all(&root).unwrap();
         let entries = vec![entry("a", 1, 1), entry("b", 2, 2)];
-        let (kept, removed) = apply_cap(&root, entries, 10);
+        let (kept, removed) = apply_cap(&root, entries, 10, &HashSet::new());
         assert_eq!(removed, 0);
         assert_eq!(kept.len(), 2);
         let _ = fs::remove_dir_all(&dir);
@@ -230,7 +184,7 @@ mod tests {
         for e in [&dated, &nodate] {
             fs::write(e.abs_path(&root), b"x").unwrap();
         }
-        let (kept, removed) = apply_cap(&root, vec![nodate, dated], 1);
+        let (kept, removed) = apply_cap(&root, vec![nodate, dated], 1, &HashSet::new());
         assert_eq!(removed, 1);
         assert_eq!(kept[0].id, "dated");
         let _ = fs::remove_dir_all(&dir);
@@ -257,7 +211,7 @@ mod tests {
         }
         let mut protect = HashSet::new();
         protect.insert("queued".to_string());
-        let (kept, removed) = apply_cap_protecting(&root, vec![old, queued], 1, &protect);
+        let (kept, removed) = apply_cap(&root, vec![old, queued], 1, &protect);
         assert_eq!(removed, 1);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].id, "queued");

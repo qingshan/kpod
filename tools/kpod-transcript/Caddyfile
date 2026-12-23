@@ -4,7 +4,7 @@ kpod.example.com {
 	}
 	@api path /health /transcript /jobs/claim /result/*
 	handle @api {
-		reverse_proxy 127.0.0.1:8780
+		reverse_proxy 127.0.0.1:8790
 	}
 	handle {
 		respond "not found" 404

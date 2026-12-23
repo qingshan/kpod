@@ -4,7 +4,7 @@
     src: url("fonts/JetBrainsMonoNerdFontMono-Regular.ttf");
 }
 
-.app-icon, .button-icon, .transport button, .overlay-icon { font-family: "JBMonoNerd", monospace; }
+.button-icon, .transport button, .overlay-icon { font-family: "JBMonoNerd", monospace; }
 button { cursor: pointer; }
 button:disabled { color: #999; border-color: #aaa; }
 button:active, .feed-pick:active { background: #000; color: #fff; }
@@ -27,9 +27,6 @@ button.primary:active { background: #fff; color: #000; }
     overflow: hidden;
 }
 
-.tabs { border: 0; border-bottom: 1px solid #000; margin: 0 0 0.5em; padding: 0.35em 0 0; }
-.tabs button { font: bold 0.83em Arial, sans-serif; border: 0; border-bottom: 3px solid transparent; background: #fff; color: #444; padding: 0.5em 1.25em 0.4em; margin: 0 0.15em 0 0; }
-.tabs button.active { color: #000; background: #fff; border-bottom-color: #000; }
 .view { margin: 0; }
 
 .player { border: 2px solid #000; background: #fff; padding: 0.3em 0.45em 0.35em; margin-bottom: 0.3em; }
@@ -47,13 +44,9 @@ button.primary:active { background: #fff; color: #000; }
 .compact .np-title, .compact .player-meta, .compact .bar, .compact .np-time { display: none; }
 .compact .player { padding: 0.2em 0.3em; margin-bottom: 0.15em; }
 .compact .transport { border-top: 0; padding-top: 0; }
-.text-action { display: block; margin: 0.55em 0 0; padding: 0.25em 0; border: 0; border-bottom: 1px solid #000; background: #fff; font: bold 0.74em Arial, sans-serif; }
 
-.section-head { overflow: hidden; border-bottom: 2px solid #000; padding: 0.2em 0 0.35em; margin: 0.4em 0 0.35em; }
-.section-title { font-size: 0.9em; font-weight: bold; line-height: 1.8; }
-.section-head button { float: right; }
-.section-head button, .field button, .buttons button, .pager button, .transcript-pager button { border: 1px solid #000; background: #fff; color: #000; font: bold 0.7em Arial, sans-serif; padding: 0.45em 0.7em; }
-.section-head button:active, .field button:active, .buttons button:active, .pager button:active, .transcript-pager button:active { background: #000; color: #fff; }
+.field button, .buttons button, .pager button { border: 1px solid #000; background: #fff; color: #000; font: bold 0.7em Arial, sans-serif; padding: 0.45em 0.7em; }
+.field button:active, .buttons button:active, .pager button:active { background: #000; color: #fff; }
 
 .row { border-bottom: 1px solid #aaa; padding: 0.42em 0.1em 0.5em; background: #fff; }
 .row.current { border-left: 4px solid #000; padding-left: 0.5em; background: #f3f3f3; }
@@ -72,8 +65,10 @@ button.primary:active { background: #fff; color: #000; }
 .noplay { font-size: 0.68em; color: #555; margin-right: 0.6em; }
 .empty { font-size: 0.76em; line-height: 1.4; padding: 0.7em 0.2em; word-wrap: break-word; }
 
+.sync { padding: 0.2em 0.2em 0.6em; }
+.sync-note { font-size: 0.72em; line-height: 1.4; margin-top: 0.4em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
 .search-row { padding: 0.1em 0 0.4em; border-bottom: 1px solid #aaa; }
-.cap-label { display: block; font-size: 0.67em; font-weight: bold; margin-bottom: 0.3em; }
 .search-row input[type="text"] { width: 47%; border: 1px solid #000; font: 0.76em Arial, sans-serif; padding: 0.42em 0.3em; margin-right: 0.25em; }
 .search-row button { margin-right: 0.25em; }
 .episode-search { overflow: hidden; white-space: nowrap; padding: 0.05em 0 0.15em; }
@@ -98,8 +93,6 @@ button.primary:active { background: #fff; color: #000; }
 .position-choice.selected { background: #000; color: #fff; }
 .position-pager { margin-top: 0.5em; font: 0.8em Arial, sans-serif; }
 .position-pager button { border: 1px solid #000; background: #fff; padding: 0.35em 0.7em; }
-.overlay .search-row input[type="text"] { width: 62%; }
-.overlay .row { padding-top: 0.35em; }
 html, body { overflow: hidden; height: 100%; }
 .transcript-copy { height: 11.6em; overflow: hidden; min-height: 0; }
 .transcript-line { font: 0.95em/1.45 Georgia, serif; height: 1.45em; overflow: hidden; white-space: nowrap; }
@@ -107,5 +100,3 @@ html, body { overflow: hidden; height: 100%; }
 .transcript-meta button { border: 1px solid #000; background: #fff; font: bold 0.95em Arial, sans-serif; padding: 0.3em 0.55em; margin-left: 0.6em; }
 .cue-now { font-weight: normal; text-decoration: underline; }
 .transcript-message { font-size: 0.8em; padding: 1em 0; }
-.transcript-pager { border-top: 1px solid #aaa; margin-top: 0.7em; padding-top: 0.55em; text-align: center; }
-.transcript-pager span { font: 0.7em Arial, sans-serif; margin: 0 0.9em; }

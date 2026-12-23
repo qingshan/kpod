@@ -5,9 +5,9 @@
 use crate::index::episode_id_for;
 use crate::rss;
 use crate::slugify;
+use crate::store;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::fs;
 use std::path::Path;
 
 /// Newest episodes kept per feed in the on-disk catalog (RSS itself is usually
@@ -59,16 +59,18 @@ impl CatalogEpisode {
             stable_hash(identity),
             ext
         );
+        // Prepared queue items carry the server's episode id in the guid.
         let queue_id = ep
             .guid
             .as_deref()
             .and_then(|guid| guid.strip_prefix("kpod:"))
             .filter(|id| id.len() == 24 && id.bytes().all(|b| b.is_ascii_hexdigit()));
-        let file_name = queue_id.map(|id| format!("{id}.mp3")).unwrap_or(file_name);
+        let (id, file_name) = match queue_id {
+            Some(id) => (id.to_string(), format!("{id}.mp3")),
+            None => (episode_id_for(feed_id, &file_name), file_name),
+        };
         CatalogEpisode {
-            id: queue_id
-                .map(str::to_string)
-                .unwrap_or_else(|| episode_id_for(feed_id, &file_name)),
+            id,
             feed_id: feed_id.to_string(),
             feed: ep.show.clone().unwrap_or_else(|| feed_title.to_string()),
             title: ep.title.clone(),
@@ -114,23 +116,13 @@ pub fn feed_id_for(title: &str, existing: &[String]) -> String {
     }
 }
 
+/// Read the catalog; a missing or corrupt file yields an empty catalog.
 pub fn load(path: &Path) -> Vec<CatalogEpisode> {
-    let Ok(text) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    serde_json::from_str(&text).unwrap_or_else(|_| Vec::new())
+    store::load_json(path)
 }
 
 pub fn save(path: &Path, entries: &[CatalogEpisode]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
-    }
-    let json = serde_json::to_string_pretty(entries).map_err(|e| e.to_string())?;
-    let tmp = std::path::PathBuf::from(format!("{}.tmp", path.display()));
-    fs::write(&tmp, json).map_err(|e| format!("write {}: {}", tmp.display(), e))?;
-    fs::rename(&tmp, path)
-        .map_err(|e| format!("rename {} -> {}: {}", tmp.display(), path.display(), e))?;
-    Ok(())
+    store::save_json(path, entries)
 }
 
 /// Replace one feed's rows and keep the newest [`MAX_PER_FEED`].
@@ -193,6 +185,7 @@ pub fn search<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn ep(id: &str, feed_id: &str, feed: &str, title: &str, pub_date: u64) -> CatalogEpisode {
         CatalogEpisode {

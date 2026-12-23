@@ -6,7 +6,4 @@ node_modules/
 .cloudflare/
 .env*
 .DS_Store
-
-.celld/
-.dev.vars
-wrangler.production.json
+kpod.local.env

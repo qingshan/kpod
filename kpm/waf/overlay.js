@@ -1,9 +1,44 @@
-/* Feed picker and transcript reader; only one overlay is open at a time. */
+/* Pickers and the transcript reader. Only one overlay is open at a time. */
 
 function closeOverlay() {
     kpodState.overlayKind = "";
     kpodState.positionId = "";
     byId("overlay").style.display = "none";
+}
+
+/*
+ * One group of numbered buttons for a picker.
+ *   heading: HTML above the buttons      attr, navAttr: data attributes
+ *   total, current: numbers 1..total     group: zero-based group to show
+ *   noun: names the pager for screen readers
+ *   label: returns the aria-label of one number
+ */
+function numberPickerHtml(o) {
+    var groups = Math.ceil(o.total / POSITION_PAGE_SIZE);
+    var start = o.group * POSITION_PAGE_SIZE + 1;
+    var end = Math.min(start + POSITION_PAGE_SIZE - 1, o.total);
+    var html = '<div class="position-title">' + o.heading + '</div><div class="position-choices">';
+    var n;
+    for (n = start; n <= end; n++) {
+        html += '<button type="button" class="position-choice' + (n === o.current ? ' selected' : '') +
+            '" ' + o.attr + '="' + n + '" aria-label="' + o.label(n) + '"' +
+            (n === o.current ? ' disabled' : '') + '>' + n + '</button>';
+    }
+    html += '</div>';
+    if (groups > 1) {
+        html += '<div class="position-pager"><button type="button" ' + o.navAttr + '="prev"' +
+            (o.group === 0 ? ' disabled' : '') + ' aria-label="Previous ' + o.noun + '">&#x2039;</button>' +
+            ' ' + (o.group + 1) + ' / ' + groups + ' ' +
+            '<button type="button" ' + o.navAttr + '="next"' +
+            (o.group + 1 === groups ? ' disabled' : '') + ' aria-label="Next ' + o.noun + '">&#x203A;</button></div>';
+    }
+    return html;
+}
+
+/* Keep a picker group in range after the list changed. */
+function clampGroup(group, total) {
+    var last = Math.ceil(total / POSITION_PAGE_SIZE) - 1;
+    return Math.max(0, Math.min(group, last));
 }
 
 function openPositionPicker(id) {
@@ -31,27 +66,17 @@ function renderPositionPicker() {
         if (items[i].id === kpodState.positionId) { current = i; break; }
     }
     if (current < 0) { closeOverlay(); return; }
-    var count = Math.ceil(items.length / POSITION_PAGE_SIZE);
-    if (kpodState.positionPage < 0) { kpodState.positionPage = 0; }
-    if (kpodState.positionPage >= count) { kpodState.positionPage = count - 1; }
-    var start = kpodState.positionPage * POSITION_PAGE_SIZE;
-    var html = '<div class="position-title">' + esc(items[current].title) + '</div><div class="position-choices">';
-    for (i = start; i < Math.min(start + POSITION_PAGE_SIZE, items.length); i++) {
-        var position = i + 1;
-        html += '<button type="button" class="position-choice' + (i === current ? ' selected' : '') +
-            '" data-position="' + position + '" aria-label="' +
-            (playing && position === 1 ? 'Play now' : 'Move to position ' + position) + '"' +
-            (i === current ? ' disabled' : '') + '>' + position + '</button>';
-    }
-    html += '</div>';
-    if (count > 1) {
-        html += '<div class="position-pager"><button type="button" data-position-nav="prev"' +
-            (kpodState.positionPage === 0 ? ' disabled' : '') + ' aria-label="Previous positions">&#x2039;</button>' +
-            ' ' + (kpodState.positionPage + 1) + ' / ' + count + ' ' +
-            '<button type="button" data-position-nav="next"' +
-            (kpodState.positionPage + 1 === count ? ' disabled' : '') + ' aria-label="Next positions">&#x203A;</button></div>';
-    }
-    byId("overlay-body").innerHTML = html;
+    kpodState.positionPage = clampGroup(kpodState.positionPage, items.length);
+    byId("overlay-body").innerHTML = numberPickerHtml({
+        heading: esc(items[current].title),
+        attr: "data-position",
+        navAttr: "data-position-nav",
+        total: items.length,
+        current: current + 1,
+        group: kpodState.positionPage,
+        noun: "positions",
+        label: function (n) { return playing && n === 1 ? "Play now" : "Move to position " + n; }
+    });
 }
 
 function openPagePicker() {
@@ -70,27 +95,17 @@ function renderPagePicker() {
     var paging = explorePaging(kpodState.lastData);
     var pageCount = paging.pageCount;
     if (pageCount <= 1) { closeOverlay(); return; }
-    var groupCount = Math.ceil(pageCount / POSITION_PAGE_SIZE);
-    if (kpodState.searchPagePickerPage < 0) { kpodState.searchPagePickerPage = 0; }
-    if (kpodState.searchPagePickerPage >= groupCount) { kpodState.searchPagePickerPage = groupCount - 1; }
-    var current = paging.page + 1;
-    var start = kpodState.searchPagePickerPage * POSITION_PAGE_SIZE + 1;
-    var html = '<div class="position-title">' + pageCount + ' pages</div><div class="position-choices">';
-    var page;
-    for (page = start; page < Math.min(start + POSITION_PAGE_SIZE, pageCount + 1); page++) {
-        html += '<button type="button" class="position-choice' + (page === current ? ' selected' : '') +
-            '" data-page-number="' + page + '" aria-label="Go to page ' + page + '"' +
-            (page === current ? ' disabled' : '') + '>' + page + '</button>';
-    }
-    html += '</div>';
-    if (groupCount > 1) {
-        html += '<div class="position-pager"><button type="button" data-page-nav="prev"' +
-            (kpodState.searchPagePickerPage === 0 ? ' disabled' : '') + ' aria-label="Previous pages">&#x2039;</button>' +
-            ' ' + (kpodState.searchPagePickerPage + 1) + ' / ' + groupCount + ' ' +
-            '<button type="button" data-page-nav="next"' +
-            (kpodState.searchPagePickerPage + 1 === groupCount ? ' disabled' : '') + ' aria-label="Next pages">&#x203A;</button></div>';
-    }
-    byId("overlay-body").innerHTML = html;
+    kpodState.searchPagePickerPage = clampGroup(kpodState.searchPagePickerPage, pageCount);
+    byId("overlay-body").innerHTML = numberPickerHtml({
+        heading: pageCount + " pages",
+        attr: "data-page-number",
+        navAttr: "data-page-nav",
+        total: pageCount,
+        current: paging.page + 1,
+        group: kpodState.searchPagePickerPage,
+        noun: "pages",
+        label: function (n) { return "Go to page " + n; }
+    });
 }
 
 function openFeedPicker() {
@@ -101,9 +116,18 @@ function openFeedPicker() {
         closeOverlay();
         return;
     }
+    kpodState.overlayKind = "feeds";
+    kpodState.feedPickerHtml = "";
+    byId("overlay-title").innerHTML = "Feeds";
+    byId("overlay").style.display = "";
+    renderFeedPicker();
+}
+
+/* Redraw the open feed picker only when its content changed. */
+function renderFeedPicker() {
     var feeds = kpodState.lastData.queueMode ? (kpodState.lastData.queueShows || []) : (kpodState.lastData.feeds || []);
     var selected = (kpodState.lastData.explore && kpodState.lastData.explore.feed) || "";
-    var html = '<div class="feed-pick' + (selected === "" ? " selected" : "") + '" data-feed="">All feeds</div>';
+    var html = syncControl(kpodState.lastData) + '<div class="feed-pick' + (selected === "" ? " selected" : "") + '" data-feed="">All feeds</div>';
     var i;
     for (i = 0; i < feeds.length; i++) {
         var feed = kpodState.lastData.queueMode ? feeds[i].id : feeds[i].title;
@@ -112,13 +136,18 @@ function openFeedPicker() {
             (feeds[i].episodeCount ? " (" + feeds[i].episodeCount + ")" : "") +
             "</div>";
     }
-    byId("overlay-title").innerHTML = "Feeds";
-    byId("overlay-body").innerHTML = html;
-    byId("overlay").style.display = "";
-    kpodState.overlayKind = "feeds";
+    if (html !== kpodState.feedPickerHtml) {
+        kpodState.feedPickerHtml = html;
+        byId("overlay-body").innerHTML = html;
+    }
 }
 
+/* How long to wait for the daemon to accept a transcript request. */
+var TRANSCRIPT_RETRY_MS = 10000;
+/* Transcript rows on screen; fitTranscript measures how many fit. */
 var TRANSCRIPT_LINES = 8;
+/* Characters per row. Rows do not wrap in CSS, so paging stays exact. */
+var TRANSCRIPT_WRAP = 48;
 
 function docTop(el) {
     var y = 0;
@@ -154,7 +183,6 @@ function fitTranscript() {
     if (kpodState.lastData) { renderNowTranscript(kpodState.lastData); }
     kpodState.fitting = false;
 }
-var TRANSCRIPT_WRAP = 48;
 
 function pushWrapped(lines, text, start) {
     var rest = String(text || "");
@@ -175,6 +203,8 @@ function pushWrapped(lines, text, start) {
     }
 }
 
+/* Split a transcript into rows. `start` is the cue time on a cue's first row;
+   `charStart`/`charEnd` place untimed text by proportion. */
 function transcriptLines(text, cues, duration) {
     var lines = [];
     var i;
@@ -186,6 +216,7 @@ function transcriptLines(text, cues, duration) {
         for (i = 0; i < cues.length; i++) {
             if ((cues[i].start || 0) > max) { max = cues[i].start || 0; }
         }
+        /* Some feeds give cue times in milliseconds. */
         if (duration && max > duration * 5) { scale = 0.001; }
         for (i = 0; i < cues.length; i++) {
             var bits = String(cues[i].text || "").split("\n");
@@ -212,6 +243,7 @@ function transcriptLines(text, cues, duration) {
     return lines;
 }
 
+/* True when row `index` belongs to the cue that starts at row `cueStart`. */
 function sameCue(lines, index, cueStart) {
     var i;
     if (index < cueStart || index >= lines.length) { return false; }
@@ -221,6 +253,7 @@ function sameCue(lines, index, cueStart) {
     return true;
 }
 
+/* The row being spoken at `position` seconds. */
 function lineAt(lines, position, duration) {
     var i;
     var best = 0;
@@ -240,20 +273,31 @@ function lineAt(lines, position, duration) {
     return best;
 }
 
+/* Draw only what changed, so e-ink does not refresh every second. */
+function setTranscriptView(html, label) {
+    if (kpodState.transcriptHtml !== html) {
+        kpodState.transcriptHtml = html;
+        byId("transcript-body").innerHTML = html;
+    }
+    if (kpodState.transcriptLabel !== label) {
+        kpodState.transcriptLabel = label;
+        byId("transcript-meta").innerHTML = label;
+    }
+}
+
+function showTranscriptMessage(html) {
+    setTranscriptView('<div class="transcript-message">' + html + '</div>', "");
+}
+
 function renderNowTranscript(data) {
-    var body = byId("transcript-body");
-    var meta = byId("transcript-meta");
-    if (!body || !meta) { return; }
     var item = currentItem(data);
     var t = data.transcript || {};
     if (!item) {
-        meta.innerHTML = "";
-        body.innerHTML = '<div class="transcript-message">Nothing queued.</div>';
+        showTranscriptMessage('Nothing queued.');
         return;
     }
     if (!item.hasTranscript && !(data.transcriptApi)) {
-        meta.innerHTML = "";
-        body.innerHTML = '<div class="transcript-message">No text transcript for this episode.</div>';
+        showTranscriptMessage('No text transcript for this episode.');
         return;
     }
     if (kpodState.transcriptFor !== item.id) {
@@ -261,25 +305,26 @@ function renderNowTranscript(data) {
         kpodState.transcriptLine = 0;
         kpodState.followTranscript = true;
     }
+    var now = new Date().getTime();
     if (t.id !== item.id || (t.state !== "ready" && t.state !== "loading" && t.state !== "error")) {
-        if (kpodState.transcriptRequestedId !== item.id) {
+        /* Ask again when the daemon has not answered: it may have restarted. */
+        if (kpodState.transcriptRequestedId !== item.id ||
+                now - kpodState.transcriptRequestedAt > TRANSCRIPT_RETRY_MS) {
             kpodState.transcriptRequestedId = item.id;
+            kpodState.transcriptRequestedAt = now;
             sendCmd({ op: "transcript_open", id: item.id });
         }
-        meta.innerHTML = "";
-        body.innerHTML = '<div class="transcript-message">Loading transcript\u2026</div>';
+        showTranscriptMessage('Loading transcript\u2026');
         return;
     }
     if (t.state === "loading") {
         kpodState.transcriptFileId = "";
         kpodState.transcriptFile = null;
-        meta.innerHTML = "";
-        body.innerHTML = '<div class="transcript-message">' + esc(t.error || "Loading transcript\u2026") + '</div>';
+        showTranscriptMessage(esc(t.error || "Loading transcript\u2026"));
         return;
     }
     if (t.state === "error") {
-        meta.innerHTML = "";
-        body.innerHTML = '<div class="transcript-message">' + esc(t.error || "Could not load transcript") + '</div>';
+        showTranscriptMessage(esc(t.error || "Could not load transcript"));
         return;
     }
     var text = t.text || "";
@@ -290,8 +335,7 @@ function renderNowTranscript(data) {
             cues = kpodState.transcriptFile.cues || [];
         } else {
             loadTranscriptFile(t.id);
-            meta.innerHTML = "";
-            body.innerHTML = '<div class="transcript-message">Loading transcript\u2026</div>';
+            showTranscriptMessage('Loading transcript\u2026');
             return;
         }
     }
@@ -317,26 +361,13 @@ function renderNowTranscript(data) {
         }
         html += '<div class="transcript-line' + (on ? " cue-now" : "") + '">' + shown + '</div>';
     }
-    var drawn = lines.length ? html : '<div class="transcript-message">Transcript is empty.</div>';
-    if (kpodState.transcriptHtml !== drawn) {
-        kpodState.transcriptHtml = drawn;
-        body.innerHTML = drawn;
+    if (!lines.length) {
+        showTranscriptMessage("Transcript is empty.");
+        return;
     }
-    var label = lines.length ? ((kpodState.transcriptLine + 1) + " / " + lines.length) : "";
+    var label = (kpodState.transcriptLine + 1) + " / " + lines.length;
     if (!kpodState.followTranscript && data.playing) {
         label += ' <button type="button" id="btn-follow" data-op="follow">Follow</button>';
     }
-    if (kpodState.transcriptLabel !== label) {
-        kpodState.transcriptLabel = label;
-        meta.innerHTML = label;
-    }
-}
-
-function openTranscript(id) {
-    showPanel("transcript", true);
-    kpodState.transcriptFor = "";
-    kpodState.transcriptRequestedId = "";
-    kpodState.followTranscript = false;
-    kpodState.transcriptLine = 0;
-    sendCmd({ op: "transcript_open", id: id });
+    setTranscriptView(html, label);
 }

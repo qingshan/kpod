@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" xmlns:podcast="https://podcastindex.org/namespace/1.0">
+<channel>
+  <title>My YouTube Podcast</title>
+  <link>https://kpod.example/private/feed.xml</link>
+  <description>Videos saved as podcast episodes.</description>
+  <language>en</language>
+  <item>
+    <title>A &amp; B &lt;test&gt;</title>
+    <guid isPermaLink="false">youtube:jNQXAC9IVRw</guid>
+    <link>https://www.youtube.com/watch?v=jNQXAC9IVRw</link>
+    <description>Video &amp; audio</description>
+    <pubDate>Sat, 10 Oct 2026 00:00:00 GMT</pubDate>
+    <itunes:duration>19</itunes:duration>
+    <enclosure url="https://kpod.example/private/media/jNQXAC9IVRw.mp3" length="1000" type="audio/mpeg"/>
+    <podcast:transcript url="https://kpod.example/private/transcripts/jNQXAC9IVRw.vtt" type="text/vtt"/>
+  </item>
+  <item>
+    <title>Second</title>
+    <guid isPermaLink="false">youtube:abcdefghijk</guid>
+    <link>https://www.youtube.com/watch?v=abcdefghijk</link>
+    <description>From O&apos;Neil</description>
+    <pubDate>Fri, 09 Oct 2026 23:59:59 GMT</pubDate>
+    <itunes:duration>60</itunes:duration>
+    <enclosure url="https://kpod.example/private/media/abcdefghijk.mp3" length="2000" type="audio/mpeg"/>
+    <podcast:transcript url="https://kpod.example/private/transcripts/abcdefghijk.vtt" type="text/vtt"/>
+  </item>
+</channel>
+</rss>

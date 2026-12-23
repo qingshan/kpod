@@ -1,12 +1,13 @@
 //! Daemon settings at `/mnt/us/kpod/var/config.json`.
 //!
 //! `maxEpisodes` caps auto-queue and how many downloaded files are kept
-//! outside the play queue. `compact` is the player chrome. `transcriptApi`
-//! is the optional transcript service; empty disables it. A missing or
-//! corrupt file loads defaults. `save` writes a temp file and renames it.
+//! outside the play queue. `compact` is the player chrome. `spokenWord` turns
+//! on the speech equalizer. `transcriptApi` is the optional transcript service.
+//! `queueUrl` and `queueToken` select the server queue. A missing or corrupt
+//! file loads defaults.
 
+use crate::store;
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::path::Path;
 
 /// Default global episode cap (newest N across all feeds).
@@ -22,6 +23,9 @@ pub struct Config {
     /// Player chrome: true shows only the button row.
     #[serde(default)]
     pub compact: bool,
+    /// Play through the "Spoken Word" equalizer.
+    #[serde(default)]
+    pub spoken_word: bool,
     /// Base URL of an online transcript service. Empty disables it.
     /// kpod calls `GET {transcriptApi}?url={audio}&id={episode}`.
     #[serde(default)]
@@ -39,6 +43,7 @@ impl Default for Config {
         Config {
             max_episodes: default_max_episodes(),
             compact: false,
+            spoken_word: false,
             transcript_api: String::new(),
             queue_url: String::new(),
             queue_token: String::new(),
@@ -46,37 +51,42 @@ impl Default for Config {
     }
 }
 
-/// Read the config; a missing or corrupt file yields defaults.
-pub fn load(path: &Path) -> Config {
-    let Ok(text) = fs::read_to_string(path) else {
-        return Config::default();
-    };
-    serde_json::from_str(&text).unwrap_or_default()
+impl Config {
+    /// `true` when the server owns the play queue; otherwise OPML feeds do.
+    pub fn queue_mode(&self) -> bool {
+        !self.queue_url.trim().is_empty()
+    }
 }
 
-/// Write the config atomically (`path + ".tmp"`, then rename). Creates the
-/// parent directory if needed.
+/// Read the config; a missing or corrupt file yields defaults.
+pub fn load(path: &Path) -> Config {
+    store::load_json(path)
+}
+
 pub fn save(path: &Path, config: &Config) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
-    }
-    let json = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
-    let tmp = std::path::PathBuf::from(format!("{}.tmp", path.display()));
-    fs::write(&tmp, json).map_err(|e| format!("write {}: {}", tmp.display(), e))?;
-    fs::rename(&tmp, path)
-        .map_err(|e| format!("rename {} -> {}: {}", tmp.display(), path.display(), e))?;
-    Ok(())
+    store::save_json(path, config)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn default_and_missing_file() {
         assert_eq!(Config::default().max_episodes, 20);
         let cfg = load(Path::new("/nonexistent/kpod/config.json"));
         assert_eq!(cfg.max_episodes, 20);
+    }
+
+    #[test]
+    fn queue_mode_needs_a_url() {
+        let mut cfg = Config::default();
+        assert!(!cfg.queue_mode());
+        cfg.queue_url = "  ".into();
+        assert!(!cfg.queue_mode());
+        cfg.queue_url = "https://kpod.example/private/queue.xml".into();
+        assert!(cfg.queue_mode());
     }
 
     #[test]
@@ -96,16 +106,18 @@ mod tests {
         let cfg = Config {
             max_episodes: 7,
             compact: true,
+            spoken_word: true,
             transcript_api: String::new(),
             queue_url: String::new(),
             queue_token: String::new(),
         };
         save(&path, &cfg).expect("save");
         assert_eq!(load(&path), cfg);
-        // File uses camelCase so hand-editing matches the WAF op payload.
+        // Hand-edited keys are camelCase.
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"maxEpisodes\": 7"), "{}", text);
         assert!(text.contains("\"compact\": true"), "{}", text);
+        assert!(text.contains("\"spokenWord\": true"), "{}", text);
         // Unknown keys are tolerated.
         fs::write(&path, "{\"maxEpisodes\": 3, \"future\": true}").unwrap();
         assert_eq!(load(&path).max_episodes, 3);

@@ -8,8 +8,7 @@
       "DOM"
     ],
     "types": [
-      "node",
-      "@cloudflare/workers-types"
+      "node"
     ],
     "strict": true,
     "noEmit": true,
@@ -17,7 +16,6 @@
     "skipLibCheck": true
   },
   "include": [
-    "src",
     "internal"
   ]
 }

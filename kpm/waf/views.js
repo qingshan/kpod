@@ -105,6 +105,12 @@ function renderPlayer(data) {
         bt.title = btTitle;
         bt.setAttribute("aria-label", btTitle);
     }
+    var eq = byId("btn-eq");
+    if (eq) {
+        eq.className = data.spokenWord ? "on" : "";
+        eq.title = data.spokenWord ? "Turn off Spoken Word" : "Turn on Spoken Word";
+        eq.setAttribute("aria-label", eq.title);
+    }
 }
 
 function renderPager(el, page, pageCount, opPrev, opNext) {
@@ -131,7 +137,8 @@ function iconBtn(op, id, glyph, label) {
         '" title="' + label + '" aria-label="' + label + '">' + glyph + '</button>';
 }
 
-function episodeRow(e, inPlaylist, playing, index, total) {
+/* `index` is the one-based queue position; Explore rows have none. */
+function episodeRow(e, inPlaylist, playing, index) {
     var actions = "";
     var id = esc(e.id);
     if (inPlaylist) {
@@ -170,6 +177,7 @@ function episodeRow(e, inPlaylist, playing, index, total) {
     return html + '</div>';
 }
 
+/* The queue as shown: the playing episode is always first. */
 function orderedPlaylist(data) {
     var items = data.playlist || [];
     if (!data.playing || !data.currentId) { return items; }
@@ -205,11 +213,47 @@ function renderPlaylist(data) {
     } else {
         var i;
         for (i = 0; i < slice.length; i++) {
-            html += episodeRow(slice[i], true, data.playing, start + i + 1, items.length);
+            html += episodeRow(slice[i], true, data.playing, start + i + 1);
         }
     }
     list.innerHTML = html;
     renderPager(byId("pl-pager"), kpodState.playlistPage, items.length ? pageCount : 0, "pl-prev", "pl-next");
+}
+
+/* Feed check control for OPML subscriptions. The server queue updates itself. */
+function syncControl(data) {
+    if (data.queueMode) { return ""; }
+    var button = "";
+    var note = "";
+    if (data.phase === "syncing") {
+        if (data.state === "stopping") {
+            note = "Stopping\u2026";
+        } else {
+            note = data.current ? "Downloading " + esc(data.current) : "Checking your shows\u2026";
+            button = '<button type="button" data-op="sync_stop">Stop</button>';
+        }
+    } else if (data.playing) {
+        note = "Pause playback to check for new episodes.";
+    } else {
+        var feeds = data.feeds || [];
+        var failed = 0;
+        var i;
+        for (i = 0; i < feeds.length; i++) {
+            if (feeds[i].lastError) { failed++; }
+        }
+        if (failed) { note = failed + " of " + feeds.length + " shows could not be checked."; }
+        button = '<button type="button" data-op="sync_now">Check for new episodes</button>';
+    }
+    return '<div class="sync buttons">' + button + (note ? '<div class="sync-note">' + note + '</div>' : '') + '</div>';
+}
+
+function exploreEmpty(data) {
+    var ex = data.explore || {};
+    if (ex.query || ex.feed) { return '<div class="empty">No matches.</div>'; }
+    var noShows = !data.queueMode && !(data.feeds || []).length;
+    return '<div class="empty">' + (noShows ?
+        'No shows yet. Connect the Kindle by USB and copy your OPML file to kpod/var/subscriptions.opml.' :
+        'No episodes yet.') + '</div>' + syncControl(data);
 }
 
 function renderExplore(data) {
@@ -239,13 +283,13 @@ function renderExplore(data) {
     }
     var html = "";
     if (total === 0) {
-        html = '<div class="empty">No episodes yet.</div>';
+        html = exploreEmpty(data);
     } else if (visible.length === 0) {
         html = '<div class="empty">No matches.</div>';
     } else {
         var i;
         for (i = 0; i < visible.length; i++) {
-            html += episodeRow(visible[i], false, false, 0, 0);
+            html += episodeRow(visible[i], false, false, 0);
         }
     }
     list.innerHTML = html;
@@ -257,6 +301,8 @@ function renderExplore(data) {
     }
 }
 
+/* Explore page numbers. Server search results are paged here; the local
+   catalog is paged by the daemon. */
 function explorePaging(data) {
     var ex = data.explore || {};
     var limit = data.queueMode ? PLAYLIST_PAGE_SIZE : (ex.limit || 10);
@@ -283,13 +329,10 @@ function render(data) {
     kpodState.lastData = data;
     setError(data.lastError ? esc(data.lastError) : "");
 
-    var label = data.playing ? "playing" : data.state;
-    var cssClass = data.playing ? "state-running" : ("state-" + data.state);
-    setState(label.charAt(0).toUpperCase() + label.slice(1), cssClass);
-
     renderPlayer(data);
     renderPlaylist(data);
     renderExplore(data);
+    if (kpodState.overlayKind === "feeds") { renderFeedPicker(); }
     if (!kpodState.compactKnown && typeof data.compact === "boolean") {
         kpodState.compactKnown = true;
         applyCompact(data.compact);
@@ -313,8 +356,9 @@ function applyCompact(on) {
     }
 }
 
-function showPanel(name, force) {
-    if (!force && kpodState.panel === name) {
+/* Show Up next or Explore. Choosing the open panel returns to the transcript. */
+function showPanel(name) {
+    if (kpodState.panel === name) {
         name = "transcript";
     }
     kpodState.panel = name;
@@ -330,6 +374,6 @@ function showPanel(name, force) {
         fitTranscript();
     }
     if (name === "explore" && kpodState.lastData && kpodState.lastData.queueMode) {
-        sendExplore(0);
+        searchExplore(currentExploreFeed());
     }
 }

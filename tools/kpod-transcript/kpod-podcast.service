@@ -1,17 +1,19 @@
 [Unit]
-Description=kpod private YouTube podcast
+Description=kpod publisher: transcript API, feeds and queue
 After=network-online.target
 Wants=network-online.target
 
 [Service]
+# Set User, WorkingDirectory, and PATH (to find Node.js 24+) for your machine.
 Type=simple
-User=qingshan
-WorkingDirectory=/srv/kpod-transcript-celld
-Environment=PATH=/home/qingshan/.local/share/mise/installs/node/24.21.0/bin:/usr/local/bin:/usr/bin:/bin
+User=kpod
+WorkingDirectory=/srv/kpod
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
 EnvironmentFile=/etc/kpod-podcast.env
-ExecStart=/home/qingshan/.local/share/mise/installs/node/24.21.0/bin/node --import tsx internal/podcast.ts
+ExecStart=/usr/bin/env node --import tsx internal/podcast.ts
 Restart=always
 RestartSec=10
+StateDirectory=kpod-podcast
 UMask=0077
 
 [Install]

@@ -1,19 +1,19 @@
 //! Text transcript formatting for the supported Podcasting 2.0 types.
 
+use crate::is_http_url;
+use serde::{Deserialize, Serialize};
+
+/// Largest transcript download accepted.
 pub const MAX_BYTES: usize = 1024 * 1024;
+/// Longest text handed to the WAF.
+pub const MAX_CHARS: usize = 800_000;
 
 /// True when the feed has no transcript and the configured API can make one
 /// from this episode's audio URL.
 pub fn needs_api_transcript(api: &str, transcript_url: Option<&str>, audio_url: &str) -> bool {
-    if api.trim().is_empty() {
-        return false;
-    }
-    if let Some(url) = transcript_url.map(str::trim) {
-        if url.starts_with("https://") || url.starts_with("http://") {
-            return false;
-        }
-    }
-    audio_url.starts_with("https://") || audio_url.starts_with("http://")
+    !api.trim().is_empty()
+        && !transcript_url.is_some_and(|url| is_http_url(url.trim()))
+        && is_http_url(audio_url)
 }
 
 /// `GET {base}?url={audio}&id={episode}` for a configured transcript service.
@@ -51,9 +51,8 @@ fn looks_like_srt(text: &str) -> bool {
     };
     first.chars().all(|c| c.is_ascii_digit()) && text.contains("-->")
 }
-pub const MAX_CHARS: usize = 800_000;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cue {
     /// Cue start, in whole seconds.
     pub start: u64,
@@ -80,6 +79,7 @@ pub fn cues(body: &[u8], kind: &str) -> Vec<Cue> {
     cap_cues(parsed)
 }
 
+/// Plain text of a transcript, without cue timings or voice tags.
 pub fn format(body: &[u8], kind: &str) -> Result<String, String> {
     if body.len() > MAX_BYTES {
         return Err("transcript is too large".into());
@@ -125,20 +125,26 @@ pub fn format(body: &[u8], kind: &str) -> Result<String, String> {
     Ok(clean.to_string())
 }
 
+/// Segment list of a JSON transcript: `{"segments": [...]}` or a bare array.
+fn json_segments(value: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
+    value
+        .get("segments")
+        .and_then(|v| v.as_array())
+        .or_else(|| value.as_array())
+}
+
+fn segment_text(part: &serde_json::Value) -> Option<&str> {
+    part.get("body")
+        .or_else(|| part.get("text"))
+        .and_then(|v| v.as_str())
+        .filter(|text| !text.trim().is_empty())
+}
+
 fn format_json(body: &[u8]) -> Result<String, String> {
     let value: serde_json::Value =
         serde_json::from_slice(body).map_err(|_| "transcript JSON is invalid")?;
-    let segments = value
-        .get("segments")
-        .and_then(|v| v.as_array())
-        .or_else(|| value.as_array());
-    if let Some(segments) = segments {
-        let parts: Vec<&str> = segments
-            .iter()
-            .filter_map(|part| part.get("body").or_else(|| part.get("text")))
-            .filter_map(|part| part.as_str())
-            .filter(|part| !part.trim().is_empty())
-            .collect();
+    if let Some(segments) = json_segments(&value) {
+        let parts: Vec<&str> = segments.iter().filter_map(segment_text).collect();
         if !parts.is_empty() {
             return Ok(parts.join("\n\n"));
         }
@@ -154,22 +160,13 @@ fn json_cues(body: &[u8]) -> Vec<Cue> {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
         return Vec::new();
     };
-    let segments = value
-        .get("segments")
-        .and_then(|v| v.as_array())
-        .or_else(|| value.as_array());
-    let Some(segments) = segments else {
+    let Some(segments) = json_segments(&value) else {
         return Vec::new();
     };
     segments
         .iter()
         .filter_map(|part| {
-            let text = part
-                .get("body")
-                .or_else(|| part.get("text"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|t| !t.is_empty())?;
+            let text = segment_text(part)?.trim();
             let start = part.get("startTime").and_then(json_seconds).unwrap_or(0);
             let end = part.get("endTime").and_then(json_seconds).unwrap_or(0);
             Some(Cue {

@@ -5,13 +5,12 @@ use std::thread;
 use std::time::Duration;
 
 use kpodd::bluetooth::{self, BtAction, BtDevice};
-use kpodd::sync::log_line;
-use kpodd::LOG_PATH;
 
-use super::set_status;
+use super::{log, set_error, set_status};
 
 const LIST_WAIT: Duration = Duration::from_secs(1);
 const LIST_TRIES: u32 = 8;
+const UNREACHABLE: &str = "Could not reach the speaker. Turn it on and try again.";
 
 pub(super) fn spawn() {
     thread::spawn(|| loop {
@@ -25,14 +24,14 @@ pub(super) fn toggle() {
         let devices = match paired() {
             Ok(devices) => devices,
             Err(error) => {
-                fail(&error);
+                set_error(error);
                 return;
             }
         };
         let action = match bluetooth::next_action(&devices) {
             Ok(action) => action,
             Err(error) => {
-                fail(error);
+                set_error(error);
                 return;
             }
         };
@@ -41,13 +40,10 @@ pub(super) fn toggle() {
             BtAction::Disconnect(address) => ("Disconnect", address.as_str()),
         };
         if let Err(error) = lipc_set(prop, address) {
-            fail(&error);
+            set_error(error);
             return;
         }
-        log_line(
-            std::path::Path::new(LOG_PATH),
-            &format!("bluetooth {prop} {address}"),
-        );
+        log(&format!("bluetooth {prop} {address}"));
         let want_connected = matches!(action, BtAction::Connect(_));
         for _ in 0..LIST_TRIES {
             thread::sleep(LIST_WAIT);
@@ -63,7 +59,7 @@ pub(super) fn toggle() {
             }
         }
         if want_connected {
-            fail("Could not reach the speaker. Turn it on and try again.");
+            set_error(UNREACHABLE);
         }
     });
 }
@@ -81,16 +77,11 @@ fn apply(devices: &[BtDevice]) {
     });
 }
 
-fn fail(message: &str) {
-    set_status(|s| {
-        s.last_error = Some(message.to_string());
-    });
-}
-
 fn clear_bt_error() {
     set_status(|s| {
-        if s.last_error.as_deref() == Some("Could not reach the speaker. Turn it on and try again.")
-            || s.last_error.as_deref() == Some("Pair a speaker in Kindle settings first.")
+        if [UNREACHABLE, bluetooth::NO_SPEAKER]
+            .iter()
+            .any(|error| s.last_error.as_deref() == Some(error))
         {
             s.last_error = None;
         }

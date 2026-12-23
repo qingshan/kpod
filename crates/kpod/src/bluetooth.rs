@@ -1,5 +1,7 @@
 //! Paired Bluetooth speakers reported by the Kindle `btfd` LIPC hash lists.
 
+pub const NO_SPEAKER: &str = "Pair a speaker in Kindle settings first.";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BtDevice {
     pub name: String,
@@ -20,7 +22,7 @@ pub fn next_action(devices: &[BtDevice]) -> Result<BtAction, &'static str> {
         return Ok(BtAction::Disconnect(dev.address.clone()));
     }
     let Some(dev) = devices.iter().find(|d| d.audio).or_else(|| devices.first()) else {
-        return Err("Pair a speaker in Kindle settings first.");
+        return Err(NO_SPEAKER);
     };
     Ok(BtAction::Connect(dev.address.clone()))
 }
@@ -105,9 +107,6 @@ Hash Index: 0
             next_action(&devices).unwrap(),
             BtAction::Disconnect("F8:0F:F9:B2:CD:17".into())
         );
-        assert_eq!(
-            next_action(&[]).unwrap_err(),
-            "Pair a speaker in Kindle settings first."
-        );
+        assert_eq!(next_action(&[]).unwrap_err(), NO_SPEAKER);
     }
 }

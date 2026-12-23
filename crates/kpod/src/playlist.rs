@@ -5,9 +5,9 @@
 //! local playback progress.
 
 use crate::catalog::CatalogEpisode;
+use crate::store;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -70,7 +70,7 @@ impl Playlist {
     }
 
     pub fn add(&mut self, id: &str) -> bool {
-        if id.is_empty() || self.items.iter().any(|x| x == id) {
+        if id.is_empty() || self.contains(id) {
             return false;
         }
         self.items.push(id.to_string());
@@ -180,7 +180,7 @@ impl Playlist {
 
     /// Queue the newest episode of each feed, newest-first, up to `max` items.
     /// Already auto-queued ids are skipped (even if the user removed them).
-    /// Ids newly appended, in queue order.
+    /// Returns the newly added ids in queue order.
     pub fn auto_queue_latest(&mut self, latest: &[CatalogEpisode], max: u64) -> Vec<String> {
         let mut added = Vec::new();
         for ep in latest {
@@ -199,29 +199,19 @@ impl Playlist {
     }
 }
 
+/// Read the queue; a missing or corrupt file yields an empty queue.
 pub fn load(path: &Path) -> Playlist {
-    let Ok(text) = fs::read_to_string(path) else {
-        return Playlist::default();
-    };
-    serde_json::from_str(&text).unwrap_or_default()
+    store::load_json(path)
 }
 
 pub fn save(path: &Path, playlist: &Playlist) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {}", parent.display(), e))?;
-    }
-    let json = serde_json::to_string_pretty(playlist).map_err(|e| e.to_string())?;
-    let tmp = std::path::PathBuf::from(format!("{}.tmp", path.display()));
-    fs::write(&tmp, json).map_err(|e| format!("write {}: {}", tmp.display(), e))?;
-    fs::rename(&tmp, path)
-        .map_err(|e| format!("rename {} -> {}: {}", tmp.display(), path.display(), e))?;
-    Ok(())
+    store::save_json(path, playlist)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::CatalogEpisode;
+    use std::fs;
 
     fn ep(id: &str, feed_id: &str, pub_date: u64) -> CatalogEpisode {
         CatalogEpisode {

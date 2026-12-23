@@ -1,8 +1,8 @@
 # End-to-end testing
 
-`tests/e2e/kpod_e2e.py` is the only end-to-end entry point. The page API is
-the same shape kmux uses: `tap`, `press`, `type`, and `command` do the work,
-and `expect` retries against `status.json`.
+`tests/e2e/kpod_e2e.py` is the only end-to-end entry point. On a Kindle,
+`tap`, `press`, `type`, and `command` do the work, and `expect` retries
+against `status.json`.
 
 ```python
 with KpodE2E() as test:
@@ -22,22 +22,26 @@ it. Screenshots are `/usr/sbin/screenshot` framebuffer PNGs.
 just test   # Rust library tests and the host WAF suite
 just e2e    # host WAF suite and the transport-geometry check; no Kindle
 just demo   # host suite, Kindle tour, MP4/GIF
-just demo-build   # re-encode target/demo without a device
+just demo-build   # re-encode dist/demo from captured frames; no Kindle
 ```
 
 `just e2e` needs Node and Python 3. `just demo` also needs `ssh kindle`
 (`KINDLE_E2E_HOST` overrides the alias), the kindlehf gcc from
-`just toolchain`, ffmpeg, and Pillow (`pip install pillow`).
+`just toolchain`, ffmpeg, Pillow (`pip install pillow`), and the shared driver
+described below.
 
 ## What the Kindle tour does
 
 The tour launches the installed player and measures the transport row before
 tapping it. It captures the player and transcript, Up next, queue-position
 picker, Explore, results-page picker, feed filter, a filtered show, search
-results, and Compact view. Cards explain server-side transcript preparation,
-automatic queued-audio downloads, and episode submission. Each device frame
+results, and Compact view. Cards explain OPML setup and the optional server.
+Each device frame
 is checked against the daemon's playback and queue state. The tour restores
 the previous Explore query, filter, and Compact setting before it exits.
+
+Record with the server queue configured: with OPML feeds, the feed picker has an
+extra button that moves the rows the tour taps.
 
 It does not sync, play, seek, toggle Bluetooth, add episodes, or edit the
 queue. Record it while kpod is idle, with an empty Explore search. The tour
@@ -49,14 +53,15 @@ Raw frames land in `target/demo/`. `tools/demo_build.py` writes
 `tools/grid_crop.py` draws a pixel grid when a capture needs to be read by
 hand. `target/` and `dist/` are build output.
 
-## What is shared across apps
+## The shared Kindle driver
 
-The device driver is app-agnostic: SSH, `status.json`, the screenshot, XTEST
-install, and the storyboard encoder. The tour, the button names, and the WAF
-assertions are not. Those stay in this repo.
+SSH, `status.json`, screenshots, XTEST installation, and cleanup come from the
+`kindle_e2e` package in the
+[kindle repository](https://github.com/qingshan/kindle). Install it with pip,
+or keep a checkout beside this one (`../kindle`). Its fixture restores the
+screen-saver setting and the foreground app when a run ends or fails.
 
-A shared copy of the driver belongs in `~/code/kindle` (there is no
-`~/work/kindle`) once a second app is ready to import it. Putting every app's
-scenarios in the catalog repo would couple their UI layouts. Until that
-import exists, kpod keeps `tests/e2e/kindle_lib.py` beside the tour that uses
-it, which is the same place kmux keeps its copy.
+`tests/e2e/kindle_lib.py` adds what only kpod needs: LIPC commands and the
+gesture log. The tour, the button names, and the WAF assertions also stay
+here. The host suite does not import the shared driver, so it runs in CI and
+in a lone checkout.

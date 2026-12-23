@@ -50,6 +50,10 @@ pub enum Op {
         #[serde(default)]
         compact: bool,
     },
+    /// Turn the "Spoken Word" equalizer on or off, also during playback.
+    EqSet {
+        spoken_word: bool,
+    },
     TranscriptOpen {
         id: String,
     },
@@ -94,6 +98,10 @@ mod tests {
         assert!(matches!(
             serde_json::from_str::<Op>(r#"{"op":"ui_set","compact":true}"#).unwrap(),
             Op::UiSet { compact: true }
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Op>(r#"{"op":"eq_set","spoken_word":true}"#).unwrap(),
+            Op::EqSet { spoken_word: true }
         ));
         assert!(
             matches!(serde_json::from_str::<Op>(r#"{"op":"library_query","query":"npr"}"#).unwrap(), Op::LibraryQuery { query } if query == "npr")

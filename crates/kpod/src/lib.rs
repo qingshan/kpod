@@ -22,17 +22,17 @@ pub mod playlist;
 pub mod queue;
 pub mod rss;
 pub mod status;
+pub mod store;
 pub mod sync;
 pub mod transcript;
+pub mod voice;
 
 /// Root under which downloaded episodes land: `/mnt/us/kpod/episodes/<feed-id>/<file>`.
 pub const EPISODES_ROOT: &str = "/mnt/us/kpod/episodes";
-/// Package var dir (config.json, index.json, sync_log.txt live here).
-pub const VAR_DIR: &str = "/mnt/us/kpod/var";
-/// OPML subscription file. Created or appended when the user adds a show;
+/// OPML subscription file. Created or appended by the `feed_add` command;
 /// an existing export is kept and only new feed URLs are inserted.
 pub const SUBSCRIPTIONS_OPML: &str = "/mnt/us/kpod/var/subscriptions.opml";
-/// Daemon config file (global retention cap).
+/// Daemon settings.
 pub const CONFIG_PATH: &str = "/mnt/us/kpod/var/config.json";
 /// Persistent episode index (titles/dates survive re-scans).
 pub const INDEX_PATH: &str = "/mnt/us/kpod/var/index.json";
@@ -40,7 +40,7 @@ pub const INDEX_PATH: &str = "/mnt/us/kpod/var/index.json";
 pub const CATALOG_PATH: &str = "/mnt/us/kpod/var/catalog.json";
 /// Play queue (empty until sync auto-queues latest episodes / the user adds).
 pub const PLAYLIST_PATH: &str = "/mnt/us/kpod/var/playlist.json";
-/// Timestamped sync log.
+/// Timestamped daemon log.
 pub const LOG_PATH: &str = "/mnt/us/kpod/var/sync_log.txt";
 /// WAF status.json (written atomically on every status mutation).
 pub const STATUS_DIR: &str = "/var/local/mesquite/kpod";
@@ -97,10 +97,15 @@ pub fn url_safe(text: &str) -> String {
         .collect()
 }
 
-/// Lock the shared status, recovering from poisoning instead of panicking (a
-/// panic in a LIPC callback would unwind through C frames).
-pub fn lock_status(status: &Mutex<status::Status>) -> MutexGuard<'_, status::Status> {
-    status
+/// `true` for an absolute http(s) address.
+pub fn is_http_url(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
+}
+
+/// Lock shared state, recovering from poisoning instead of panicking (a panic
+/// in a LIPC callback would unwind through C frames).
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -113,7 +118,7 @@ pub fn mutate_status(
     f: impl FnOnce(&mut status::Status),
 ) {
     {
-        let mut s = lock_status(status);
+        let mut s = lock(status);
         f(&mut s);
         s.updated_at = now_epoch();
     }
@@ -145,7 +150,7 @@ pub const LIPC_ERROR_DUPLICATE_SERVICE_NAME: c_int = 17;
 /// `value` must point to a writable buffer of at least `capacity` bytes and
 /// `data` must point to a `size_t` holding that capacity.
 pub unsafe fn write_string_prop(value: *mut c_void, data: *mut c_void, s: &str) -> c_int {
-    let buf = value as *mut c_char;
+    let buf = value as *mut u8;
     let capacity = &mut *(data as *mut usize);
     let needed = s.len() + 1;
     if needed > *capacity {
@@ -157,7 +162,7 @@ pub unsafe fn write_string_prop(value: *mut c_void, data: *mut c_void, s: &str) 
     // byte after a &str is not guaranteed to be readable (adjacent literals get
     // merged without interior NULs).
     unsafe {
-        std::ptr::copy_nonoverlapping(s.as_ptr(), buf as *mut u8, s.len());
+        std::ptr::copy_nonoverlapping(s.as_ptr(), buf, s.len());
         *buf.add(s.len()) = 0;
     };
     LIPC_OK
@@ -256,7 +261,7 @@ mod tests {
             s.downloaded = 3;
         });
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        let s = lock_status(&status);
+        let s = lock(&status);
         assert_eq!(s.downloaded, 3);
         assert!(s.updated_at > 0);
     }

@@ -91,6 +91,14 @@ context.render({ state:"idle", playing:true, playPosition:30, currentId:"one", b
     id:"one", title:"Episode", feed:"Feed", duration:60, downloaded:true, playable:true, current:true
 }], explore:{items:[], total:0, offset:0, limit:5, feed:"", query:""}, feeds:[] });
 assert.equal(elements["btn-bt"].className, "on");
+assert.equal(elements["btn-eq"].className, "");
+press("btn-eq");
+assert.deepEqual(JSON.parse(JSON.stringify(sent.pop())), { op:"eq_set", spoken_word:true });
+context.render(Object.assign({}, context.kpodState.lastData, { spokenWord:true }));
+assert.equal(elements["btn-eq"].className, "on");
+assert(/Turn off/.test(elements["btn-eq"].title));
+press("btn-eq");
+assert.equal(sent.pop().spoken_word, false);
 assert(/Office speaker/.test(elements["btn-bt"].title));
 context.render({ state:"idle", playing:true, playPosition:30, currentId:"one", lastError:"Could not reach the speaker.", btConnected:false, playlist:[{
     id:"one", title:"Episode", feed:"Feed", duration:60, downloaded:true, playable:true, current:true
@@ -300,4 +308,59 @@ assert(/data-position="1"/.test(elements["overlay-body"].innerHTML));
 elements["overlay-body"].listeners.mousedown({ target: action({"data-position":"1"}) });
 flush();
 assert.equal(sent.pop().position, 1);
+function transcriptState(hasTranscript, transcript) {
+    return { state:"idle", playing:false, playPosition:0, currentId:"cue", playlist:[{
+        id:"cue", title:"Cued", feed:"Feed", duration:60, downloaded:true, playable:true, current:true, hasTranscript:hasTranscript
+    }], explore:{items:[], total:0, offset:0, limit:5, feed:"", query:""}, feeds:[], transcript:transcript };
+}
+var paused = { id:"cue", state:"ready", text:"Same words.", error:"", cues:[] };
+context.render(transcriptState(true, paused));
+assert(/Same words/.test(elements["transcript-body"].innerHTML));
+assert.equal(elements["transcript-meta"].innerHTML, "1 / 1");
+context.render(transcriptState(false, paused));
+assert(/No text transcript/.test(elements["transcript-body"].innerHTML));
+assert.equal(elements["transcript-meta"].innerHTML, "");
+context.render(transcriptState(true, paused));
+assert(/Same words/.test(elements["transcript-body"].innerHTML), "a message does not hide an unchanged transcript");
+assert.equal(elements["transcript-meta"].innerHTML, "1 / 1");
+sent.length = 0;
+context.kpodState.transcriptRequestedId = "";
+context.render(transcriptState(true, { id:"", state:"" }));
+context.render(transcriptState(true, { id:"", state:"" }));
+assert.equal(sent.filter(function (op) { return op.op === "transcript_open"; }).length, 1, "one request while waiting");
+context.kpodState.transcriptRequestedAt -= 11000;
+context.render(transcriptState(true, { id:"", state:"" }));
+assert.equal(sent.filter(function (op) { return op.op === "transcript_open"; }).length, 2, "asks again when a restarted daemon forgot");
+
+function opmlState(extra) {
+    return Object.assign({ state:"idle", phase:"done", playing:false, playPosition:0, currentId:"", playlist:[],
+        explore:{items:[], total:0, offset:0, limit:10, feed:"", query:""}, feeds:[{title:"Feed"}] }, extra);
+}
+context.closeOverlay();
+context.render(opmlState({ feeds:[] }));
+assert(/subscriptions\.opml/.test(elements["explore-list"].innerHTML), "no shows explains the OPML file");
+context.render(opmlState({}));
+assert(/data-op="sync_now"/.test(elements["explore-list"].innerHTML), "an empty catalog offers a feed check");
+elements["explore-list"].listeners.mousedown({ target: action({"data-op":"sync_now"}) });
+flush();
+assert.deepEqual(JSON.parse(JSON.stringify(sent.pop())), {op:"sync_now"});
+context.render(opmlState({ explore:{items:[], total:0, offset:0, limit:10, feed:"", query:"bird"} }));
+assert(/No matches/.test(elements["explore-list"].innerHTML));
+context.openFeedPicker();
+assert(/data-op="sync_now"/.test(elements["overlay-body"].innerHTML));
+context.render(opmlState({ state:"running", phase:"syncing", current:"A & B" }));
+assert(/data-op="sync_stop"/.test(elements["overlay-body"].innerHTML), "the open picker follows the sync");
+assert(/Downloading A &amp; B/.test(elements["overlay-body"].innerHTML));
+elements["overlay-body"].listeners.mousedown({ target: action({"data-op":"sync_stop"}) });
+flush();
+assert.deepEqual(JSON.parse(JSON.stringify(sent.pop())), {op:"sync_stop"});
+context.render(opmlState({ state:"stopping", phase:"syncing" }));
+assert(!/data-op=/.test(elements["overlay-body"].innerHTML), "stopping has no button");
+context.render(opmlState({ playing:true }));
+assert(/Pause playback/.test(elements["overlay-body"].innerHTML) && !/data-op=/.test(elements["overlay-body"].innerHTML));
+context.render(opmlState({ feeds:[{title:"One", lastError:"offline"}, {title:"Two"}] }));
+assert(/1 of 2 shows could not be checked/.test(elements["overlay-body"].innerHTML));
+context.render(opmlState({ queueMode:true, phase:"syncing", state:"running" }));
+assert(!/data-op="sync/.test(elements["overlay-body"].innerHTML + elements["explore-list"].innerHTML), "the server queue has no feed check");
+context.closeOverlay();
 console.log("Kpod WAF E2E: script order, rendering, commands, paging, and overlays OK");

@@ -5,7 +5,7 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 default:
     @just --list
 
-# Host-testable daemon logic, then the WAF suite. Do not natively link kpodd.
+# Host-testable daemon logic, then the WAF suite. Does not link kpodd.
 test:
     cargo test -p kpod --lib
     just e2e
@@ -14,7 +14,12 @@ test:
 e2e:
     python3 tests/e2e/kpod_e2e.py
 
-# Record the Kindle tour and encode dist/demo. Needs ssh kindle, ffmpeg, Pillow.
+# Tests and types of the transcript and queue server. Run `npm ci` there once.
+test-transcript:
+    cd tools/kpod-transcript && npm test && npm run typecheck
+
+# Record the Kindle tour and encode dist/demo. Needs ssh kindle, ffmpeg, Pillow,
+# and the kindle repository checked out beside this one.
 demo:
     ./tools/build-kindle-xinput.sh
     python3 tests/e2e/kpod_e2e.py --record

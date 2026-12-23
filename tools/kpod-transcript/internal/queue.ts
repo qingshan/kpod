@@ -3,6 +3,8 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { XMLParser } from "fast-xml-parser";
+import { transaction } from "./db.ts";
+import type { TranscriptStatus } from "./jobs.ts";
 
 export interface SourceEpisode {
   id: string; showId: string; show: string; title: string; description: string; audioUrl: string;
@@ -40,7 +42,7 @@ const descriptionText = (value: unknown): string => {
   return str(value).replace(/<!\[CDATA\[/g, "").replace(/\]\]>/g, "")
     .replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
 };
-const xml = (value: string): string => value.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;" })[c]!);
+export const xml = (value: string): string => value.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;" })[c]!);
 const digest = (value: string): string => createHash("sha256").update(value).digest("hex").slice(0, 24);
 const date = (value: unknown): number => { const n = Date.parse(field(value)); return Number.isFinite(n) ? Math.floor(n / 1000) : 0; };
 const duration = (value: unknown): number => {
@@ -93,7 +95,7 @@ export class QueueManager {
   private refreshing = false;
   private preparing = false;
   constructor(private db: DatabaseSync, private root: string, private origin: string,
-    private transcriptApi: string) {
+    private generate?: (audioUrl: string, id: string) => TranscriptStatus) {
     db.exec(`CREATE TABLE IF NOT EXISTS queue_shows (
       id TEXT PRIMARY KEY, url TEXT NOT NULL UNIQUE, title TEXT NOT NULL,
       refreshed INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '');
@@ -128,15 +130,10 @@ export class QueueManager {
   removeFeed(identifier: string): boolean {
     const show = this.db.prepare("SELECT id FROM queue_shows WHERE id=? OR url=?").get(identifier, identifier) as { id: string } | undefined;
     if (!show) return false;
-    this.db.exec("BEGIN");
-    try {
+    transaction(this.db, () => {
       this.db.prepare("DELETE FROM queue_episodes WHERE show_id=? AND queue_order IS NULL").run(show.id);
       this.db.prepare("DELETE FROM queue_shows WHERE id=?").run(show.id);
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+    });
     return true;
   }
   shows(): Show[] { return this.db.prepare("SELECT * FROM queue_shows ORDER BY title").all() as unknown as Show[]; }
@@ -182,26 +179,21 @@ export class QueueManager {
     if (!row) return undefined;
     if (row.audioType !== "audio/mpeg" && !/\.mp3(?:\?|$)/i.test(row.audioUrl)) return undefined;
     if (!row.queueOrder) {
-      const queued = this.db.prepare("SELECT id,play_started FROM queue_episodes WHERE queue_order IS NOT NULL ORDER BY queue_order,id")
-        .all() as { id: string; play_started: number }[];
-      const first = queued[0];
+      const queued = this.queuedIds();
+      const first = queued.length ? this.db.prepare("SELECT id,play_started FROM queue_episodes WHERE id=?")
+        .get(queued[0]) as { id: string; play_started: number } : undefined;
       const started = first && currentId === first.id && typeof currentStarted === "boolean"
         ? currentStarted : !!first?.play_started;
-      queued.splice(started ? 1 : 0, 0, { id, play_started: 0 });
-      this.db.exec("BEGIN IMMEDIATE");
-      try {
+      queued.splice(started ? 1 : 0, 0, id);
+      transaction(this.db, () => {
         if (first && currentId === first.id && typeof currentStarted === "boolean") {
           this.db.prepare("UPDATE queue_episodes SET play_started=? WHERE id=?").run(Number(currentStarted), first.id);
         }
-        this.setPositions(queued.map(item => item.id));
+        this.setPositions(queued);
         this.db.prepare(`UPDATE queue_episodes SET
           prep_state=CASE WHEN prep_state='ready' THEN 'ready' ELSE 'pending' END,
           prep_error='',next_attempt=0 WHERE id=?`).run(id);
-        this.db.exec("COMMIT");
-      } catch (error) {
-        this.db.exec("ROLLBACK");
-        throw error;
-      }
+      });
     } else if (row.prepState === "error") {
       this.db.prepare("UPDATE queue_episodes SET prep_state='pending',prep_error='',next_attempt=0 WHERE id=?").run(id);
     }
@@ -211,16 +203,10 @@ export class QueueManager {
   remove(id: string): boolean {
     const row = this.get(id);
     if (!row || !row.queueOrder) return false;
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+    transaction(this.db, () => {
       this.db.prepare("UPDATE queue_episodes SET queue_order=NULL,play_started=0 WHERE id=?").run(id);
-      const queued = this.db.prepare("SELECT id FROM queue_episodes WHERE queue_order IS NOT NULL ORDER BY queue_order,id").all() as { id: string }[];
-      this.setPositions(queued.map(item => item.id));
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+      this.setPositions(this.queuedIds());
+    });
     return true;
   }
   markPlayback(id: string, started: boolean): boolean {
@@ -230,28 +216,23 @@ export class QueueManager {
   }
   move(id: string, dir: number): boolean {
     if (!Number.isInteger(dir) || dir === 0) return false;
-    const rows = this.db.prepare("SELECT id FROM queue_episodes WHERE queue_order IS NOT NULL ORDER BY queue_order,id")
-      .all() as { id: string }[];
-    const index = rows.findIndex(row => row.id === id);
+    const index = this.queuedIds().indexOf(id);
     return index >= 0 && this.moveTo(id, index + 1 + Math.sign(dir));
   }
   moveTo(id: string, position: number): boolean {
     if (!Number.isInteger(position)) return false;
-    const rows = this.db.prepare("SELECT id FROM queue_episodes WHERE queue_order IS NOT NULL ORDER BY queue_order,id").all() as { id: string }[];
-    const from = rows.findIndex(row => row.id === id);
-    if (from < 0 || position < 1 || position > rows.length) return false;
+    const ids = this.queuedIds();
+    const from = ids.indexOf(id);
+    if (from < 0 || position < 1 || position > ids.length) return false;
     if (from === position - 1) return true;
-    const [item] = rows.splice(from, 1);
-    rows.splice(position - 1, 0, item);
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      this.setPositions(rows.map(row => row.id));
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+    ids.splice(from, 1);
+    ids.splice(position - 1, 0, id);
+    transaction(this.db, () => this.setPositions(ids));
     return true;
+  }
+  private queuedIds(): string[] {
+    return this.db.prepare("SELECT id FROM queue_episodes WHERE queue_order IS NOT NULL ORDER BY queue_order,id")
+      .all().map(item => item.id as string);
   }
   private setPositions(ids: string[]): void {
     const update = this.db.prepare("UPDATE queue_episodes SET queue_order=? WHERE id=?");
@@ -282,45 +263,40 @@ export class QueueManager {
       const episode = row(raw);
       this.db.prepare("UPDATE queue_episodes SET prep_state='preparing' WHERE id=?").run(episode.id);
       try {
-        const candidates: Array<{ url: string; type: string; generated: boolean }> = [];
-        if (episode.transcriptUrl && ["text/vtt", "application/x-subrip"].includes(episode.transcriptType)) {
-          candidates.push({ url: episode.transcriptUrl, type: episode.transcriptType, generated: false });
+        if (!await this.prepareTranscript(episode)) {
+          this.db.prepare("UPDATE queue_episodes SET next_attempt=? WHERE id=?").run(Date.now() + 20_000, episode.id);
         }
-        const generated = this.transcriptUrl(episode);
-        if (generated) candidates.push({ url: generated, type: "text/vtt", generated: true });
-        if (!candidates.length) throw new Error("Transcript service is not configured");
-        let failure = "Transcript unavailable";
-        for (const candidate of candidates) {
-          try {
-            const response = await fetch(candidate.url, { signal: AbortSignal.timeout(60_000) });
-            if (response.status === 503 && candidate.generated) {
-              this.db.prepare("UPDATE queue_episodes SET next_attempt=? WHERE id=?").run(Date.now() + 20_000, episode.id);
-              return;
-            }
-            if (!response.ok) throw new Error(`Transcript returned ${response.status}`);
-            const bytes = Buffer.from(await response.arrayBuffer());
-            if (!bytes.length || bytes.length > 1_048_576) throw new Error("Transcript is empty or too large");
-            const head = bytes.toString("utf8", 0, 64).trimStart();
-            if (candidate.type === "text/vtt" && !head.startsWith("WEBVTT")) throw new Error("Transcript is not WebVTT");
-            if (candidate.type === "application/x-subrip" && !bytes.includes("-->")) throw new Error("Transcript is not SRT");
-            await mkdir(join(this.root, "queue-transcripts"), { recursive: true });
-            await writeFile(join(this.root, "queue-transcripts", `${episode.id}.txt.part`), bytes);
-            await rename(join(this.root, "queue-transcripts", `${episode.id}.txt.part`), join(this.root, "queue-transcripts", `${episode.id}.txt`));
-            this.db.prepare("UPDATE queue_episodes SET prep_state='ready',ready_type=?,prep_error='',next_attempt=0 WHERE id=?").run(candidate.type, episode.id);
-            return;
-          } catch (error) { failure = String(error); }
-        }
-        throw new Error(failure);
       } catch (error) {
         this.db.prepare("UPDATE queue_episodes SET prep_state='error',prep_error=? WHERE id=?").run(String(error).slice(0, 300), episode.id);
       }
     } finally { this.preparing = false; }
   }
-  private transcriptUrl(row: Row): string {
-    if (!this.transcriptApi) return "";
-    const url = new URL(this.transcriptApi);
-    url.searchParams.set("url", row.audioUrl);
-    url.searchParams.set("id", row.id);
-    return url.href;
+  /** Cache the feed's transcript, or a generated one. Returns false while Whisper is still working. */
+  private async prepareTranscript(episode: Row): Promise<boolean> {
+    let failure: unknown = new Error("Transcript service is not configured");
+    if (episode.transcriptUrl && ["text/vtt", "application/x-subrip"].includes(episode.transcriptType)) {
+      try {
+        const response = await fetch(episode.transcriptUrl, { signal: AbortSignal.timeout(60_000) });
+        if (!response.ok) throw new Error(`Transcript returned ${response.status}`);
+        await this.storeTranscript(episode.id, Buffer.from(await response.arrayBuffer()), episode.transcriptType);
+        return true;
+      } catch (error) { failure = error; }
+    }
+    if (!this.generate) throw failure;
+    const result = this.generate(episode.audioUrl, episode.id);
+    if (result.state === "pending") return false;
+    if (result.state === "error") throw new Error(`Transcript failed: ${result.error}`);
+    await this.storeTranscript(episode.id, Buffer.from(result.vtt), "text/vtt");
+    return true;
+  }
+  private async storeTranscript(id: string, bytes: Buffer, type: string): Promise<void> {
+    if (!bytes.length || bytes.length > 1_048_576) throw new Error("Transcript is empty or too large");
+    if (type === "text/vtt" && !bytes.toString("utf8", 0, 64).trimStart().startsWith("WEBVTT")) throw new Error("Transcript is not WebVTT");
+    if (type === "application/x-subrip" && !bytes.includes("-->")) throw new Error("Transcript is not SRT");
+    const folder = join(this.root, "queue-transcripts"), file = join(folder, `${id}.txt`);
+    await mkdir(folder, { recursive: true });
+    await writeFile(`${file}.part`, bytes);
+    await rename(`${file}.part`, file);
+    this.db.prepare("UPDATE queue_episodes SET prep_state='ready',ready_type=?,prep_error='',next_attempt=0 WHERE id=?").run(type, id);
   }
 }

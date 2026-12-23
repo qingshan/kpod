@@ -1,21 +1,17 @@
 /*
- * Kpod podcast-player WAF.
+ * kpod podcast-player WAF: shared state, commands, and taps.
  *
  * ES5 only (Mesquite runs an old WebKit - no const/let/arrow functions/
  * template literals/Promises). Talks to the device in two ways:
  *
- *   1. One-way commands via the kpodd LIPC service (dev.qingshan.kpodd):
- *      kindle.messaging has no synchronous "call and get a result back"
- *      API, so ops are sent as JSON on the `cmd` property and the daemon
- *      pushes them onto its dispatcher queue.
- *   2. Status is read back by polling the daemon's own status.json
- *      (written into this WAF's directory,
- *      /var/local/mesquite/kpod/status.json) with a plain
- *      same-directory XMLHttpRequest every 3 seconds.
+ *   1. One-way JSON commands on the `cmd` property of the kpodd LIPC service
+ *      (dev.qingshan.kpodd). kindle.messaging cannot return a result.
+ *   2. Files the daemon writes into this WAF's directory
+ *      (/var/local/mesquite/kpod/), read with XMLHttpRequest: status.json
+ *      every second, nav.json for the page buttons, and transcript.json for
+ *      the open transcript.
  *
- * Playback: this WAF's WebKit has no HTML5 media backend, so episodes are
- * streamed by the daemon itself (mp3 decode -> the device's GStreamer
- * mixersink -> Bluetooth speaker). The WAF is a remote control.
+ * The daemon plays the audio; this WebKit has no HTML5 media backend.
  */
 
 var KPOD_ID = "dev.qingshan.kpodd";
@@ -27,28 +23,29 @@ var refreshTimer = null;
 
 var kpodState = {
     lastData: null,
+    panel: "transcript",
+    overlayKind: "",
     playlistPage: 0,
     positionId: "",
     positionPage: 0,
-    searchPagePickerPage: 0,
-    searchPage: 0,
+    feedPickerHtml: "",
     searchKey: "",
-    overlayKind: "",
-    transcriptId: "",
-    transcriptTitle: "",
-    transcriptLine: 0,
+    searchPage: 0,
+    searchPagePickerPage: 0,
     navSeq: -1,
+    compact: false,
+    compactKnown: false,
+    fitting: false,
     followTranscript: true,
     transcriptFor: "",
+    transcriptLine: 0,
     transcriptRequestedId: "",
+    transcriptRequestedAt: 0,
     transcriptFileId: "",
     transcriptFileLoading: "",
     transcriptFile: null,
-    view: "now",
-    panel: "transcript",
-    compact: false,
-    compactKnown: false,
-    fitting: false
+    transcriptHtml: null,
+    transcriptLabel: null
 };
 
 function sendCmd(op) {
@@ -63,6 +60,7 @@ function fetchStatusJson() {
     pollStatusJson(render, "status.json missing - is kpodd running? Tap the Home screen icon to reopen the app (it restarts the daemon).");
 }
 
+/* Invert `el` for a beat before acting, so e-ink shows the tap. */
 function flashThen(el, fn) {
     if (!el) {
         fn();
@@ -80,6 +78,7 @@ function flashThen(el, fn) {
     }, PRESS_FLASH_MS);
 }
 
+/* Run `fn` on mousedown, ignoring taps until the flash has finished. */
 function bindTap(el, fn) {
     if (!el) {
         return;

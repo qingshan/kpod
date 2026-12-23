@@ -18,44 +18,53 @@ function currentExploreFeed() {
     return "";
 }
 
-function sendExplore(offset) {
+function sendExploreQuery(query, feed, offset) {
+    sendCmd({ op: "explore_query", query: query || "", feed: feed || "", offset: offset });
+}
+
+/* Search again from the first page, with the text in the search box. */
+function searchExplore(feed) {
     kpodState.searchPage = 0;
-    sendCmd({
-        op: "explore_query",
-        query: currentExploreQuery(),
-        feed: currentExploreFeed(),
-        offset: offset || 0
-    });
+    sendExploreQuery(currentExploreQuery(), feed, 0);
+}
+
+/* Go to a zero-based results page, keeping the current search. */
+function showExplorePage(page) {
+    var paging = explorePaging(kpodState.lastData);
+    if (kpodState.lastData.queueMode) {
+        kpodState.searchPage = Math.max(0, Math.min(page, paging.pageCount - 1));
+        renderExplore(kpodState.lastData);
+        return;
+    }
+    var ex = kpodState.lastData.explore;
+    sendExploreQuery(ex.query, ex.feed, Math.max(0, page * paging.limit));
+}
+
+function turnPlaylistPage(dir) {
+    kpodState.playlistPage += dir;
+    if (kpodState.lastData) { renderPlaylist(kpodState.lastData); }
 }
 
 function onListTap(target) {
-    var op = target.getAttribute && target.getAttribute("data-op");
-    var id = target.getAttribute && target.getAttribute("data-id");
-    var nav = target.getAttribute && target.getAttribute("data-nav");
-    if (nav === "pl-prev") {
-        kpodState.playlistPage -= 1;
-        if (kpodState.lastData) {
-            renderPlaylist(kpodState.lastData);
-        }
-        return;
-    }
-    if (nav === "pl-next") {
-        kpodState.playlistPage += 1;
-        if (kpodState.lastData) {
-            renderPlaylist(kpodState.lastData);
-        }
+    var op = target.getAttribute("data-op");
+    var id = target.getAttribute("data-id");
+    var nav = target.getAttribute("data-nav");
+    if (nav === "pl-prev" || nav === "pl-next") {
+        turnPlaylistPage(nav === "pl-next" ? 1 : -1);
         return;
     }
     if (nav === "ex-page") {
         openPagePicker();
         return;
     }
+    if (op === "sync_now" || op === "sync_stop") {
+        sendCmd({ op: op });
+        return;
+    }
     if (!op || !id) {
         return;
     }
-    if (op === "transcript") {
-        openTranscript(id);
-    } else if (op === "play") {
+    if (op === "play") {
         var data = kpodState.lastData;
         var current = data && data.playing && data.currentId === id;
         if (data && data.playing && !current) {
@@ -102,6 +111,7 @@ function loadTranscriptFile(id) {
     try { xhr.send(null); } catch (err3) {}
 }
 
+/* Page-turn buttons reach the daemon, not this page; it publishes nav.json. */
 function pollNav() {
     if (typeof XMLHttpRequest === "undefined") { return; }
     var xhr = new XMLHttpRequest();
@@ -126,32 +136,17 @@ function pollNav() {
     try { xhr.send(null); } catch (err3) {}
 }
 
+/* Page the visible panel back (-1) or forward (1). */
 function pageContent(dir) {
     if (!dir) { return; }
     if (kpodState.overlayKind) { return; }
     if (kpodState.panel === "explore") {
         if (!kpodState.lastData || !kpodState.lastData.explore) { return; }
-        if (kpodState.lastData.queueMode) {
-            var paging = explorePaging(kpodState.lastData);
-            kpodState.searchPage = Math.max(0, Math.min(paging.page + dir, paging.pageCount - 1));
-            renderExplore(kpodState.lastData);
-            return;
-        }
-        var limit = kpodState.lastData.explore.limit || 10;
-        var offset = kpodState.lastData.explore.offset || 0;
-        var next = offset + dir * limit;
-        if (next < 0) { next = 0; }
-        sendCmd({
-            op: "explore_query",
-            query: kpodState.lastData.explore.query || "",
-            feed: kpodState.lastData.explore.feed || "",
-            offset: next
-        });
+        showExplorePage(explorePaging(kpodState.lastData).page + dir);
         return;
     }
     if (kpodState.panel === "upnext") {
-        kpodState.playlistPage += dir;
-        if (kpodState.lastData) { renderPlaylist(kpodState.lastData); }
+        turnPlaylistPage(dir);
         return;
     }
     kpodState.followTranscript = false;
@@ -159,6 +154,7 @@ function pageContent(dir) {
     if (kpodState.lastData) { renderNowTranscript(kpodState.lastData); }
 }
 
+/* True when a touch started on a control, so it is not a swipe. */
 function controlTarget(node) {
     while (node) {
         var tag = node.tagName ? String(node.tagName).toLowerCase() : "";
@@ -172,7 +168,6 @@ function controlTarget(node) {
 
 function hookGestures() {
     try {
-        if (typeof getKindle !== "function") { return; }
         var kindle = getKindle();
         if (!kindle || !kindle.gestures) { return; }
         kindle.gestures.onswipe = function (direction) {
@@ -227,6 +222,61 @@ function hookPageKeys() {
     });
 }
 
+/* Taps inside the open picker. */
+
+function onPositionTap(target) {
+    var position = Number(target.getAttribute("data-position"));
+    var nav = target.getAttribute("data-position-nav");
+    if (nav) {
+        flashThen(target, function () {
+            kpodState.positionPage += nav === "next" ? 1 : -1;
+            renderPositionPicker();
+        });
+        return;
+    }
+    if (!position || position > kpodState.lastData.playlist.length) { return; }
+    flashThen(target, function () {
+        var id = kpodState.positionId;
+        var playing = kpodState.lastData.playing;
+        closeOverlay();
+        if (playing && position === 1) {
+            sendCmd({ op: "play_start", id: id });
+        } else {
+            sendCmd({ op: "playlist_move", id: id, position: position });
+        }
+    });
+}
+
+function onPageTap(target) {
+    var page = Number(target.getAttribute("data-page-number"));
+    var nav = target.getAttribute("data-page-nav");
+    if (nav) {
+        flashThen(target, function () {
+            kpodState.searchPagePickerPage += nav === "next" ? 1 : -1;
+            renderPagePicker();
+        });
+        return;
+    }
+    if (!page || page > explorePaging(kpodState.lastData).pageCount) { return; }
+    flashThen(target, function () {
+        closeOverlay();
+        showExplorePage(page - 1);
+    });
+}
+
+function onFeedTap(target) {
+    var feed = target.getAttribute("data-feed");
+    if (target.getAttribute("data-op")) {
+        flashThen(target, function () { onListTap(target); });
+        return;
+    }
+    if ((" " + target.className + " ").indexOf(" feed-pick ") < 0) { return; }
+    flashThen(target, function () {
+        closeOverlay();
+        searchExplore(feed);
+    });
+}
+
 document.addEventListener("DOMContentLoaded", function () {
     hookChromeOnGo("dev.qingshan.kpod", "kpod");
     startAutoRefresh(fetchStatusJson, 1000);
@@ -253,6 +303,10 @@ document.addEventListener("DOMContentLoaded", function () {
     bindTap(byId("btn-bt"), function () {
         sendCmd({ op: "bt_toggle" });
     });
+    bindTap(byId("btn-eq"), function () {
+        if (!kpodState.lastData) { return; }
+        sendCmd({ op: "eq_set", spoken_word: !kpodState.lastData.spokenWord });
+    });
     bindTap(byId("btn-compact"), function () {
         applyCompact(!kpodState.compact);
         kpodState.compactKnown = true;
@@ -263,7 +317,7 @@ document.addEventListener("DOMContentLoaded", function () {
         }
     });
     bindTap(byId("btn-search"), function () {
-        sendExplore(0);
+        searchExplore(currentExploreFeed());
     });
     bindTap(byId("btn-feed"), openFeedPicker);
     bindTap(byId("overlay-close"), closeOverlay);
@@ -309,69 +363,12 @@ document.addEventListener("DOMContentLoaded", function () {
             return;
         }
         if (kpodState.overlayKind === "position") {
-            var position = Number(target.getAttribute("data-position"));
-            var nav = target.getAttribute("data-position-nav");
-            if (nav === "prev" || nav === "next") {
-                flashThen(target, function () {
-                    kpodState.positionPage += nav === "next" ? 1 : -1;
-                    renderPositionPicker();
-                });
-            } else if (target.getAttribute("data-position") !== null &&
-                       position > 0 && position <= kpodState.lastData.playlist.length) {
-                flashThen(target, function () {
-                    var id = kpodState.positionId;
-                    var playing = kpodState.lastData.playing;
-                    closeOverlay();
-                    if (playing && position === 1) {
-                        sendCmd({ op: "play_start", id: id });
-                    } else {
-                        sendCmd({ op: "playlist_move", id: id, position: position });
-                    }
-                });
-            }
-            return;
+            onPositionTap(target);
+        } else if (kpodState.overlayKind === "pages") {
+            onPageTap(target);
+        } else {
+            onFeedTap(target);
         }
-        if (kpodState.overlayKind === "pages") {
-            var page = Number(target.getAttribute("data-page-number"));
-            var pageNav = target.getAttribute("data-page-nav");
-            if (pageNav === "prev" || pageNav === "next") {
-                flashThen(target, function () {
-                    kpodState.searchPagePickerPage += pageNav === "next" ? 1 : -1;
-                    renderPagePicker();
-                });
-            } else if (target.getAttribute("data-page-number") !== null) {
-                var ex = kpodState.lastData.explore;
-                var paging = explorePaging(kpodState.lastData);
-                if (page < 1 || page > paging.pageCount || page === paging.page + 1) {
-                    return;
-                }
-                flashThen(target, function () {
-                    closeOverlay();
-                    if (kpodState.lastData.queueMode) {
-                        kpodState.searchPage = page - 1;
-                        renderExplore(kpodState.lastData);
-                    } else {
-                        sendCmd({ op: "explore_query", query: ex.query || "", feed: ex.feed || "",
-                            offset: (page - 1) * paging.limit });
-                    }
-                });
-            }
-            return;
-        }
-        if ((" " + target.className + " ").indexOf(" feed-pick ") < 0) {
-            return;
-        }
-        var feed = target.getAttribute("data-feed") || "";
-        flashThen(target, function () {
-            closeOverlay();
-            kpodState.searchPage = 0;
-            sendCmd({
-                op: "explore_query",
-                query: currentExploreQuery(),
-                feed: feed,
-                offset: 0
-            });
-        });
     });
 
     fetchStatusJson();

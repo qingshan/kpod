@@ -1,39 +1,48 @@
+//! The daemon's shared state and the helpers its threads use to change it.
+
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use kpodd::catalog::{self, CatalogEpisode};
 use kpodd::config::{self, Config};
 use kpodd::index::{self, IndexedEpisode};
 use kpodd::playlist::{self, Playlist};
 use kpodd::status::Status;
-use kpodd::sync::{self, log_line};
+use kpodd::store::write_atomic;
+use kpodd::sync::{self, Stores};
 use kpodd::{
-    lock_status, mutate_status, CATALOG_PATH, CONFIG_PATH, INDEX_PATH, LOG_PATH, PLAYLIST_PATH,
-    STATUS_DIR, STATUS_PATH,
+    lock, mutate_status, CATALOG_PATH, CONFIG_PATH, INDEX_PATH, LOG_PATH, PLAYLIST_PATH,
+    STATUS_PATH,
 };
 
 mod bluetooth;
 mod buttons;
 mod dispatcher;
+mod queue;
+mod subscriptions;
+mod transcript;
 mod worker;
 
 pub(super) use dispatcher::dispatch;
 
-pub(super) fn spawn_buttons() {
-    buttons::spawn();
-}
+/// How often the server queue is mirrored.
+const QUEUE_POLL: Duration = Duration::from_secs(45);
 
-pub(super) fn spawn_bluetooth() {
+/// Start the threads that watch the page buttons and the Bluetooth speaker.
+pub(super) fn spawn_watchers() {
+    buttons::spawn();
     bluetooth::spawn();
 }
 
+/// A worker job (sync, refresh, download, or playback) is running.
 static WORKER_RUNNING: AtomicBool = AtomicBool::new(false);
 static QUEUE_UPDATE_RUNNING: AtomicBool = AtomicBool::new(false);
+/// The running worker job is playback.
 static PLAYING_JOB: AtomicBool = AtomicBool::new(false);
+/// Stops the sync job.
 static STOP: AtomicBool = AtomicBool::new(false);
-static PLAY_STOP: AtomicBool = AtomicBool::new(false);
-static PLAY_SKIP: Mutex<Option<String>> = Mutex::new(None);
 static STATUS: OnceLock<Mutex<Status>> = OnceLock::new();
 static INDEX: OnceLock<Mutex<Vec<IndexedEpisode>>> = OnceLock::new();
 static CATALOG: OnceLock<Mutex<Vec<CatalogEpisode>>> = OnceLock::new();
@@ -55,254 +64,125 @@ fn playlist_mutex() -> &'static Mutex<Playlist> {
     PLAYLIST.get_or_init(|| Mutex::new(playlist::load(Path::new(PLAYLIST_PATH))))
 }
 
-fn play_skip() -> std::sync::MutexGuard<'static, Option<String>> {
-    PLAY_SKIP.lock().unwrap_or_else(|p| p.into_inner())
-}
-
-// --- status.json writer ----------------------------------------------------
-
-fn write_status_file() {
-    let json = lock_status(status_mutex()).to_json();
-    let _ = std::fs::create_dir_all(STATUS_DIR);
-    let tmp = format!("{}.tmp", STATUS_PATH);
-    if std::fs::write(&tmp, &json).is_ok() {
-        let _ = std::fs::rename(&tmp, STATUS_PATH);
+fn stores() -> Stores<'static> {
+    Stores {
+        index: index_mutex(),
+        catalog: catalog_mutex(),
+        playlist: playlist_mutex(),
+        status: status_mutex(),
+        log_path: Path::new(LOG_PATH),
+        on_update: &write_status_file,
     }
 }
 
+fn write_status_file() {
+    // One writer at a time, so an older snapshot cannot replace a newer one.
+    static WRITER: Mutex<()> = Mutex::new(());
+    let _writer = lock(&WRITER);
+    let _ = write_atomic(Path::new(STATUS_PATH), status_json());
+}
+
 pub(super) fn set_status(f: impl FnOnce(&mut Status)) {
-    let on_update = || write_status_file();
-    mutate_status(status_mutex(), &on_update, f);
+    mutate_status(status_mutex(), &write_status_file, f);
+}
+
+/// Show `message` under the player controls.
+pub(super) fn set_error(message: impl Into<String>) {
+    let message = message.into();
+    set_status(|s| s.last_error = Some(message));
+}
+
+fn log(message: &str) {
+    sync::log_line(Path::new(LOG_PATH), message);
 }
 
 fn current_config() -> Config {
     config::load(Path::new(CONFIG_PATH))
 }
 
-/// Ask the transcript API to prepare an episode that has no feed transcript.
-/// A miss only starts the remote job; it does not change the open transcript.
-fn prefetch_transcript(id: &str) {
-    let Some((audio, transcript_url)) = ({
-        let cat = catalog_mutex().lock().unwrap_or_else(|p| p.into_inner());
-        cat.iter()
-            .find(|e| e.id == id)
-            .map(|e| (e.url.clone(), e.transcript_url.clone()))
-    }) else {
-        return;
-    };
-    let api = current_config().transcript_api;
-    if !kpodd::transcript::needs_api_transcript(&api, transcript_url.as_deref(), &audio) {
-        return;
-    }
-    let url = match kpodd::transcript::api_request_url(api.trim(), &audio, id) {
-        Ok(url) => url,
-        Err(error) => {
-            log_line(Path::new(LOG_PATH), &format!("transcript {id}: {error}"));
-            return;
+/// Change and save the config. A failed save is shown to the user.
+fn update_config(change: impl FnOnce(&mut Config)) -> Option<Config> {
+    let mut cfg = current_config();
+    change(&mut cfg);
+    match config::save(Path::new(CONFIG_PATH), &cfg) {
+        Ok(()) => Some(cfg),
+        Err(e) => {
+            set_error(format!("could not save config: {e}"));
+            None
         }
-    };
-    let id = id.to_string();
-    std::thread::spawn(move || {
-        let note = match kpodd::http::fetch_transcript(&url, kpodd::transcript::MAX_BYTES) {
-            Ok(kpodd::http::TranscriptFetch::Ready(_)) => format!("transcript ready {id}"),
-            Ok(kpodd::http::TranscriptFetch::Pending(message)) => {
-                format!("transcript {id}: {message}")
-            }
-            Err(error) => format!("transcript {id}: {error}"),
-        };
-        log_line(Path::new(LOG_PATH), &note);
-    });
+    }
 }
 
-fn persist_playlist_locked() {
-    let pl = playlist_mutex()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
-    let _ = playlist::save(Path::new(PLAYLIST_PATH), &pl);
+/// Change the playlist and save it before anyone else can change it again.
+fn update_playlist<T>(change: impl FnOnce(&mut Playlist) -> T) -> T {
+    let mut playlist = lock(playlist_mutex());
+    let result = change(&mut playlist);
+    if let Err(e) = playlist::save(Path::new(PLAYLIST_PATH), &playlist) {
+        log(&format!("warning: could not save playlist: {e}"));
+    }
+    result
 }
 
+/// Rebuild the WAF views from the shared state.
 fn publish() {
-    let feeds = lock_status(status_mutex()).feeds.clone();
-    let dummy_feeds: Vec<sync::FeedRun> = feeds
-        .into_iter()
-        .map(|f| sync::FeedRun {
-            spec: kpodd::opml::FeedSpec {
-                title: f.title.clone(),
-                url: f.url.clone(),
-            },
-            feed_id: f.id,
-            title: f.title,
-            last_sync_at: f.last_sync_at,
-            last_error: f.last_error,
-        })
-        .collect();
-    let cat = catalog_mutex()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
-    let pl = playlist_mutex()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
-    let idx = index_mutex()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
-    let on_update = || write_status_file();
-    if dummy_feeds.is_empty() {
-        // Fall back to a full refresh so OPML feeds appear on first mutation
-        // before any sync has run.
-        drop(cat);
-        drop(pl);
-        drop(idx);
-        sync::run_refresh(
-            index_mutex(),
-            catalog_mutex(),
-            playlist_mutex(),
-            &current_config(),
-            status_mutex(),
-            Path::new(LOG_PATH),
-            &on_update,
-        );
-        return;
+    let feeds = lock(status_mutex()).feeds.clone();
+    if feeds.is_empty() {
+        // Re-read the subscriptions, in case the OPML file was just added.
+        stores().refresh(&current_config());
+    } else {
+        stores().publish(&feeds);
     }
-    sync::publish_views(status_mutex(), &on_update, &dummy_feeds, &cat, &pl, &idx);
-}
-
-fn resolve_play_id(requested: &str) -> Option<String> {
-    let pl = playlist_mutex().lock().unwrap_or_else(|p| p.into_inner());
-    if !requested.is_empty() {
-        // Explore rows are queued by the caller before playback.
-        return Some(requested.to_string());
-    }
-    pl.current_id.clone().or_else(|| pl.items.first().cloned())
-}
-
-fn set_current_id(id: &str) {
-    let moved = {
-        let mut pl = playlist_mutex().lock().unwrap_or_else(|p| p.into_inner());
-        if pl.contains(id) {
-            pl.current_id = Some(id.to_string());
-            pl.move_to_front(id)
-        } else {
-            false
-        }
-    };
-    if moved && !current_config().queue_url.is_empty() {
-        if let Err(error) = kpodd::queue::change(
-            &current_config(),
-            "move",
-            serde_json::json!({ "id": id, "position": 1 }),
-        ) {
-            set_status(|s| s.last_error = Some(error));
-        }
-    }
-    persist_playlist_locked();
-}
-
-fn report_playback(id: &str, started: bool) {
-    if current_config().queue_url.is_empty() {
-        return;
-    }
-    let episode_id = id.to_string();
-    std::thread::spawn(move || {
-        let _ = kpodd::queue::change(
-            &current_config(),
-            "playback",
-            serde_json::json!({ "id": episode_id, "started": started }),
-        );
-    });
-}
-
-fn neighbor_id(dir: i32) -> Option<String> {
-    let pl = playlist_mutex().lock().unwrap_or_else(|p| p.into_inner());
-    let cur = pl
-        .current_id
-        .clone()
-        .or_else(|| pl.items.first().cloned())?;
-    pl.neighbor(&cur, dir)
 }
 
 pub(super) fn status_json() -> String {
-    lock_status(status_mutex()).to_json()
+    lock(status_mutex()).to_json()
 }
 
+/// Publish the saved state, then keep the server queue mirrored if there is one.
 pub(super) fn initialize() {
-    status_mutex();
-    index_mutex();
-    catalog_mutex();
-    playlist_mutex();
+    let cfg = current_config();
     set_status(|s| {
-        let cfg = current_config();
         s.max_episodes = cfg.max_episodes;
         s.compact = cfg.compact;
+        s.spoken_word = cfg.spoken_word;
         s.transcript_api = !cfg.transcript_api.trim().is_empty();
-        s.queue_mode = !cfg.queue_url.trim().is_empty();
+        s.queue_mode = cfg.queue_mode();
     });
-    let on_update = || write_status_file();
-    sync::run_refresh(
-        index_mutex(),
-        catalog_mutex(),
-        playlist_mutex(),
-        &current_config(),
-        status_mutex(),
-        Path::new(LOG_PATH),
-        &on_update,
-    );
-    let (current, saved) = {
-        let pl = playlist_mutex().lock().unwrap_or_else(|p| p.into_inner());
-        let current = pl.current_id.clone();
-        let saved = current.as_ref().map(|id| pl.progress_of(id)).unwrap_or(0);
-        (current, saved)
+    stores().refresh(&cfg);
+    let current = {
+        let pl = lock(playlist_mutex());
+        pl.current_id.clone().map(|id| (pl.progress_of(&id), id))
     };
-    if saved > 0 {
-        set_status(|s| {
-            s.play_position = saved;
-        });
-        write_status_file();
+    if let Some((saved, id)) = current {
+        if saved > 0 {
+            set_status(|s| s.play_position = saved);
+        }
+        queue::report_playback(&id, saved > 0);
     }
-    if let Some(id) = current {
-        report_playback(&id, saved > 0);
-    }
-    log_line(Path::new(LOG_PATH), "daemon start");
-    if !current_config().queue_url.is_empty() {
+    log("daemon start");
+    if cfg.queue_mode() {
         worker::start_job(worker::Job::Sync);
         std::thread::spawn(|| loop {
-            std::thread::sleep(std::time::Duration::from_secs(45));
-            if !WORKER_RUNNING.load(std::sync::atomic::Ordering::SeqCst)
-                && !QUEUE_UPDATE_RUNNING.load(std::sync::atomic::Ordering::SeqCst)
-            {
-                worker::start_job(worker::Job::Sync);
-            } else if lock_status(status_mutex()).playing {
-                worker::start_queue_update();
-            }
-            let ex = lock_status(status_mutex()).explore.clone();
-            dispatcher::refresh_queue_search(ex.query, ex.feed);
+            std::thread::sleep(QUEUE_POLL);
+            queue::sync_soon();
+            queue::refresh_search();
         });
     }
 }
 
 /// Store the current episode's position. While audio is running, skip writes
 /// until the position has moved at least 10 seconds.
-pub(super) fn remember_progress(force: bool) {
+fn remember_progress(force: bool) {
     let (id, pos, playing) = {
-        let st = lock_status(status_mutex());
+        let st = lock(status_mutex());
         (st.current_id.clone(), st.play_position, st.playing)
     };
     if id.is_empty() {
         return;
     }
-    let changed = {
-        let mut pl = playlist_mutex().lock().unwrap_or_else(|p| p.into_inner());
-        let prev = pl.progress_of(&id);
-        if pos == prev || (!force && playing && pos.abs_diff(prev) < 10) {
-            false
-        } else {
-            pl.set_progress(&id, pos)
-        }
-    };
-    if changed {
-        persist_playlist_locked();
+    let prev = lock(playlist_mutex()).progress_of(&id);
+    if pos == prev || (!force && playing && pos.abs_diff(prev) < 10) {
+        return;
     }
+    update_playlist(|pl| pl.set_progress(&id, pos));
 }

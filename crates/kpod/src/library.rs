@@ -12,9 +12,7 @@ pub struct Hit {
 /// `true` when `text` is a single http(s) URL the user can subscribe to directly.
 pub fn is_feed_url(text: &str) -> bool {
     let text = text.trim();
-    (text.starts_with("https://") || text.starts_with("http://"))
-        && !text.chars().any(char::is_whitespace)
-        && text.len() <= 2000
+    crate::is_http_url(text) && !text.chars().any(char::is_whitespace) && text.len() <= 2000
 }
 
 pub fn title_from_url(url: &str) -> String {

@@ -401,34 +401,31 @@ pub fn parse_rfc3339(s: &str) -> Option<u64> {
     }
     let num = |r: std::ops::Range<usize>| -> Option<i64> { s.get(r)?.parse().ok() };
     let year = num(0..4)?;
-    if &s[4..5] != "-" {
+    if bytes[4] != b'-' {
         return None;
     }
     let month = num(5..7)? as u32;
-    if &s[7..8] != "-" {
+    if bytes[7] != b'-' {
         return None;
     }
     let day = num(8..10)? as u32;
-    if &s[10..11] != "T" && &s[10..11] != "t" {
+    if !matches!(bytes[10], b'T' | b't') {
         return None;
     }
     let h = num(11..13)? as u32;
-    if &s[13..14] != ":" {
+    if bytes[13] != b':' {
         return None;
     }
     let mi = num(14..16)? as u32;
-    if &s[16..17] != ":" {
+    if bytes[16] != b':' {
         return None;
     }
     let sec = num(17..19)? as u32;
     let mut pos = 19;
     // Optional fractional seconds (ignored).
-    if s.get(pos..pos + 1) == Some(".") {
-        pos += 1; // skip the dot; then consume the fractional digits
-        while s
-            .get(pos..pos + 1)
-            .is_some_and(|c| c.chars().next().unwrap().is_ascii_digit())
-        {
+    if bytes.get(pos) == Some(&b'.') {
+        pos += 1;
+        while bytes.get(pos).is_some_and(u8::is_ascii_digit) {
             pos += 1;
         }
     }
@@ -544,6 +541,15 @@ mod tests {
     </item>
   </channel>
 </rss>"#;
+
+    #[test]
+    fn rfc3339_rejects_non_ascii_text() {
+        assert_eq!(
+            parse_rfc3339("2024\u{5e74}01\u{6708}01\u{65e5} 12:00:00"),
+            None
+        );
+        assert_eq!(parse_rfc3339("2024-01-01T12:00:00\u{ff0b}08:00"), None);
+    }
 
     #[test]
     fn parses_podcast_transcript_links() {

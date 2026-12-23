@@ -1,8 +1,10 @@
-import { spawn } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runQuiet } from "./exec.ts";
 
+const whisper = process.env.KTR_WHISPER || "/srv/kpod-transcript/whisper-cli";
+const model = process.env.KTR_MODEL || "/srv/kpod-transcript/ggml-small.en.bin";
 const AUDIO_EXT = /\.(mp3|m4a|mp4|aac|ogg|opus|wav|flac)(?:$|\?)/i;
 
 export function appleStreamFromHtml(html: string): string {
@@ -36,21 +38,6 @@ async function resolveAudioUrl(url: string): Promise<string> {
   const response = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0" }, signal: AbortSignal.timeout(30000) });
   if (!response.ok) throw new Error(`Apple Podcasts page returned ${response.status}`);
   return appleStreamFromHtml(await response.text());
-}
-
-function run(bin: string, args: string[], timeoutMs: number): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { stdio: ["ignore", "ignore", "pipe"] });
-    let errorText = "";
-    child.stderr.on("data", (chunk: Buffer) => { errorText = (errorText + chunk.toString()).slice(-1000); });
-    const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
-    child.on("error", (error) => { clearTimeout(timer); reject(error); });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      if (code === 0) resolve();
-      else reject(new Error(`${bin} exited ${code}: ${errorText.trim()}`));
-    });
-  });
 }
 
 // whisper.cpp emits short cues; merge adjoining words into readable sentences.
@@ -88,20 +75,17 @@ function timestampMs(value: string): number {
   return seconds * 1000;
 }
 
-export async function transcribe(url: string, whisper: string, model: string): Promise<string> {
-  return transcribeMedia(await resolveAudioUrl(url), whisper, model);
+export async function transcribe(url: string): Promise<string> {
+  return transcribeMedia(await resolveAudioUrl(url));
 }
 
-export async function transcribeLocal(path: string, whisper: string, model: string): Promise<string> {
-  return transcribeMedia(path, whisper, model);
-}
-
-async function transcribeMedia(media: string, whisper: string, model: string): Promise<string> {
+/** Transcribe an audio URL or an absolute local path. */
+export async function transcribeMedia(media: string): Promise<string> {
   const folder = await mkdtemp(join(tmpdir(), "kpod-transcript-"));
   try {
     const wav = join(folder, "audio.wav"), stem = join(folder, "out");
-    await run("ffmpeg", ["-y", ...(media.startsWith("/") ? [] : ["-user_agent", "Mozilla/5.0"]), "-i", media, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wav], 30 * 60_000);
-    await run(whisper, ["-m", model, "-f", wav, "-l", "en", "-t", "2", "-ovtt", "-of", stem], 8 * 60 * 60_000);
+    await runQuiet("ffmpeg", ["-y", ...(media.startsWith("/") ? [] : ["-user_agent", "Mozilla/5.0"]), "-i", media, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wav], 30 * 60_000);
+    await runQuiet(whisper, ["-m", model, "-f", wav, "-l", "en", "-t", "2", "-ovtt", "-of", stem], 8 * 60 * 60_000);
     return sentenceVtt(await readFile(stem + ".vtt", "utf8"));
   } finally {
     await rm(folder, { recursive: true, force: true });
